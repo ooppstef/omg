@@ -18,6 +18,16 @@ def load_build_py_command():
 
 
 class TestPackaging(unittest.TestCase):
+    def test_ths_extra_and_web_assets_are_declared(self):
+        with patch("setuptools.setup") as setup:
+            runpy.run_path(str(ROOT / "setup.py"), run_name="__test_setup__")
+        kwargs = setup.call_args.kwargs
+        self.assertIn("ths", kwargs["extras_require"])
+        self.assertIn("flask>=3.0,<4", kwargs["extras_require"]["ths"])
+        self.assertIn("ths_web_assets/*.html", kwargs["package_data"]["stocks"])
+        self.assertIn("ths_web_assets/*.css", kwargs["package_data"]["stocks"])
+        self.assertIn("ths_web_assets/*.js", kwargs["package_data"]["stocks"])
+
     def test_build_py_removes_stale_build_lib(self):
         clean_build_py = load_build_py_command()
 

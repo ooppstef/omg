@@ -11,6 +11,7 @@ COMMAND_META = {
     "rot": ("rot", "板块轮动"),
     "filter": ("filter_menu", "筛选菜单"),
     "copy": (None, "同步自选"),
+    "web": (None, "打开本机自选工作台"),
     "crowd": ("crowd", "交易拥挤度"),
     "etf": ("etf", "主题ETF点评"),
     "mood": ("mood", "市场情绪"),
@@ -26,6 +27,15 @@ def run_command(command):
         import stocks.copy_watchlist as copy_watchlist
 
         return copy_watchlist.copy_watchlist()
+
+    if command == "web":
+        try:
+            from stocks.ths_web import main as web_main
+        except ModuleNotFoundError as exc:
+            if exc.name in {"flask", "werkzeug"}:
+                raise SystemExit("请先安装可选依赖：pip install -e '.[ths]'") from exc
+            raise
+        return web_main()
 
     import stocks.main as stocks
 

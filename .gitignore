@@ -16,6 +16,11 @@ build/
 my_list.txt
 stocks/my_list.txt
 !stocks/my_list.txt.example
+ths_*.json
+ths_*.json.bak
+ths_*.lock
+.ths_*
+.ths/
 */.serena/*
 .claude
 stocks/filter/__pycache__

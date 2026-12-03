@@ -45,11 +45,20 @@ setup(
         ],
     },
     install_requires=INSTALL_REQUIRES,
+    extras_require={
+        "ths": [
+            "flask>=3.0,<4",
+            "ths-favorite @ git+https://github.com/sunnysab/ths-favorite.git@f81b294742b8a34b8561cd37b2a418787f10e6ab",
+        ]
+    },
     package_data={
         "stocks": [
             "etf_universe.csv",
             "ai/bundled_skills/*/SKILL.md",
             "templates/*.html",
+            "ths_web_assets/*.html",
+            "ths_web_assets/*.css",
+            "ths_web_assets/*.js",
         ]
     },
     include_package_data=True,

@@ -14,6 +14,12 @@ class TestCli(unittest.TestCase):
     def test_init_command_is_available(self):
         self.assertIn("init", main_controller.COMMANDS)
 
+    def test_web_command_opens_local_workbench(self):
+        self.assertIn("web", main_controller.COMMANDS)
+        with patch("stocks.ths_web.main", return_value=None) as web_main:
+            main_controller.run_command("web")
+        web_main.assert_called_once_with()
+
     def test_notice_help_describes_secondary_watchlist_quotes(self):
         self.assertEqual(
             main_controller.COMMAND_META["notice"][1],

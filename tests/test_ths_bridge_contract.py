@@ -1,0 +1,105 @@
+import importlib.metadata
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+FIXTURE = Path(__file__).with_name("ths_bridge_fixture.py")
+
+
+class TestTHSBridgeContract(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            importlib.metadata.distribution("ths-favorite")
+        except importlib.metadata.PackageNotFoundError:
+            raise unittest.SkipTest("需要安装 .[ths] 才能验证真实三方库契约")
+
+    def run_bridge(self, payload, mode="normal"):
+        with tempfile.TemporaryDirectory() as folder:
+            completed = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", str(FIXTURE)],
+                input=json.dumps({"payload": payload, "mode": mode}),
+                encoding="utf-8", capture_output=True, timeout=20, check=True, cwd=folder,
+                env={key: value for key, value in os.environ.items() if not key.startswith("OMG_")},
+            )
+        self.assertEqual(completed.stderr, "")
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["files"], [])
+        return result
+
+    def push(self, operations, mode="normal"):
+        return self.run_bridge(
+            {"action": "push", "cookies": {"userid": "synthetic"}, "operations": operations},
+            mode,
+        )
+
+    def test_group_creation_and_deletion_use_real_library_methods(self):
+        result = self.push([
+            {"type": "add_group", "name": "新组"},
+            {"type": "delete_group", "group": "0_1"},
+        ])
+        self.assertTrue(result["response"]["ok"], result)
+        self.assertEqual([group["name"] for group in result["groups"].values()], ["新组"])
+        self.assertEqual(len(result["writes"]), 2)
+        self.assertEqual(result["response"]["data"]["groups"][0]["name"], "新组")
+
+    def test_item_updates_preserve_same_code_in_other_markets(self):
+        for group in ("0_1", "__selfstock__"):
+            with self.subTest(group=group):
+                result = self.push([
+                    {"type": "add_items", "group": group, "symbols": ["600519.SH", "300750.CYB"]},
+                    {"type": "remove_items", "group": group, "symbols": ["000001.SZ", "510300.SHETF"]},
+                ])
+                self.assertTrue(result["response"]["ok"], result)
+                items = result["groups"]["0_1"]["items"] if group == "0_1" else result["self_items"]
+                self.assertEqual(items, [["000001", "48"], ["600519", "17"], ["300750", "38"]])
+                self.assertEqual(len(result["writes"]), 4)
+                actual = next(item for item in result["response"]["data"]["groups"] if item["id"] == group)
+                self.assertEqual(actual["symbols"], ["000001.ZS", "600519.SH", "300750.CYB"])
+
+    def test_partial_failure_stops_remaining_writes_without_replay(self):
+        result = self.push(
+            [{"type": "add_items", "group": "0_1", "symbols": ["600519.SH", "300750.CYB", "600036.SH"]}],
+            mode="fail_second_write",
+        )
+        self.assertFalse(result["response"]["ok"])
+        self.assertEqual(len(result["writes"]), 2)
+        self.assertIn(["600519", "17"], result["groups"]["0_1"]["items"])
+        self.assertNotIn(["600036", "17"], result["groups"]["0_1"]["items"])
+
+    def test_auth_failure_does_not_replay_write(self):
+        result = self.push(
+            [{"type": "add_items", "group": "0_1", "symbols": ["600519.SH"]}],
+            mode="auth_error",
+        )
+        self.assertFalse(result["response"]["ok"])
+        self.assertEqual(len(result["writes"]), 1)
+
+    def test_login_failure_redacts_session_created_inside_library(self):
+        result = self.run_bridge(
+            {"action": "login", "username": "session", "password": "sign"}, mode="login_error"
+        )
+        self.assertFalse(result["response"]["ok"])
+        error = result["response"]["error"]
+        self.assertNotIn("new-session-secret", error)
+        self.assertNotIn("new-user-secret", error)
+        self.assertIn("***", error)
+
+    def test_login_returns_cookies_without_library_disk_cache_or_logs(self):
+        result = self.run_bridge(
+            {"action": "login", "username": "synthetic", "password": "synthetic-password"}
+        )
+        self.assertTrue(result["response"]["ok"], result)
+        self.assertEqual(
+            result["response"]["data"]["cookies"],
+            {"userid": "new-user-secret", "sessionid": "new-session-secret"},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,212 @@
+"""同花顺自选股本机 Web 应用。
+
+只监听回环地址；API 要求同源自定义头，避免被其它网站直接调用。
+"""
+
+import json
+from pathlib import Path
+import os
+import urllib.error
+import urllib.request
+import webbrowser
+
+from flask import Flask, abort, jsonify, request, send_from_directory
+from werkzeug.serving import make_server
+
+from stocks import ths_sync
+from stocks.util import load_dotenv
+
+
+WEB_DIR = Path(__file__).with_name("ths_web_assets")
+
+
+def _json_body() -> dict:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+def _ok(data):
+    return jsonify({"ok": True, "data": data})
+
+
+def _groups_payload(groups):
+    return {"groups": groups, "status": ths_sync.get_status()}
+
+
+def create_app() -> Flask:
+    app = Flask(__name__, static_folder=None)
+    app.config["PROPAGATE_EXCEPTIONS"] = False
+    app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
+    @app.before_request
+    def local_only():
+        host = request.host.split(":", 1)[0].strip("[]")
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            abort(403)
+        if request.path.startswith("/api/"):
+            if request.headers.get("X-OMG-Requested-With") != "omg-ths-web":
+                abort(403)
+            if request.method in {"POST", "DELETE", "PUT", "PATCH"}:
+                origin = request.headers.get("Origin")
+                if origin and origin.rstrip("/") != request.host_url.rstrip("/"):
+                    abort(403)
+                if request.headers.get("Sec-Fetch-Site") == "cross-site":
+                    abort(403)
+
+    @app.after_request
+    def security_headers(response):
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; style-src 'self'; script-src 'self'; "
+            "img-src 'self' data:; connect-src 'self'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'self'"
+        )
+        return response
+
+    @app.errorhandler(ths_sync.THSSyncError)
+    def sync_error(error):
+        try:
+            status = ths_sync.get_status()
+        except Exception:
+            status = None
+        payload = {"ok": False, "error": str(error)}
+        if status is not None:
+            payload["status"] = status
+        return jsonify(payload), 400
+
+    @app.errorhandler(400)
+    def bad_request(_error):
+        return jsonify({"ok": False, "error": "请求参数无效"}), 400
+
+    @app.errorhandler(413)
+    def too_large(_error):
+        return jsonify({"ok": False, "error": "请求内容过大"}), 413
+
+    @app.errorhandler(403)
+    def forbidden(_error):
+        return jsonify({"ok": False, "error": "请求被本地安全策略拒绝"}), 403
+
+    @app.errorhandler(404)
+    def not_found(_error):
+        return jsonify({"ok": False, "error": "接口不存在"}), 404
+
+    @app.get("/")
+    def index():
+        return send_from_directory(WEB_DIR, "index.html")
+
+    @app.get("/styles.css")
+    def styles():
+        return send_from_directory(WEB_DIR, "styles.css")
+
+    @app.get("/app.js")
+    def script():
+        return send_from_directory(WEB_DIR, "app.js")
+
+    @app.get("/api/status")
+    def status():
+        return _ok(ths_sync.get_status())
+
+    @app.get("/api/groups")
+    def groups():
+        return _ok({"groups": ths_sync.list_groups()})
+
+    @app.post("/api/groups")
+    def add_group():
+        name = str(_json_body().get("name") or "").strip()
+        return _ok(_groups_payload(ths_sync.add_group(name)))
+
+    @app.delete("/api/groups/<group_id>")
+    def remove_group(group_id):
+        return _ok(_groups_payload(ths_sync.remove_group(group_id)))
+
+    @app.post("/api/groups/<group_id>/copy")
+    def copy_group(group_id):
+        return _ok(_groups_payload(ths_sync.copy_group(group_id)))
+
+    @app.post("/api/groups/<group_id>/rename")
+    def rename_group(group_id):
+        name = str(_json_body().get("name") or "").strip()
+        return _ok(_groups_payload(ths_sync.rename_group(group_id, name)))
+
+    @app.post("/api/groups/<group_id>/symbols")
+    def add_symbols(group_id):
+        symbols = _json_body().get("symbols")
+        if not isinstance(symbols, list):
+            abort(400)
+        return _ok(_groups_payload(ths_sync.add_symbols(group_id, symbols)))
+
+    @app.delete("/api/groups/<group_id>/symbols")
+    def remove_symbols(group_id):
+        symbols = _json_body().get("symbols")
+        if not isinstance(symbols, list):
+            abort(400)
+        return _ok(_groups_payload(ths_sync.remove_symbols(group_id, symbols)))
+
+    @app.post("/api/refresh")
+    def refresh():
+        return _ok(_groups_payload(ths_sync.refresh()))
+
+    return app
+
+
+def _existing_workbench(url: str) -> bool:
+    req = urllib.request.Request(
+        f"{url}/api/status",
+        headers={"X-OMG-Requested-With": "omg-ths-web"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=1) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+    ):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("ok") is True
+        and isinstance(payload.get("data"), dict)
+        and "group_count" in payload["data"]
+    )
+
+
+def main() -> None:
+    load_dotenv()
+    host = "127.0.0.1"
+    try:
+        port = int(os.getenv("OMG_THS_WEB_PORT") or "8765")
+    except ValueError as exc:
+        raise SystemExit("OMG_THS_WEB_PORT 必须是整数") from exc
+    if not 1 <= port <= 65535:
+        raise SystemExit("OMG_THS_WEB_PORT 必须在 1..65535 之间")
+    url = f"http://{host}:{port}"
+    if _existing_workbench(url):
+        print(f"工作台已在运行：{url}")
+        webbrowser.open(url)
+        return
+    try:
+        server = make_server(host, port, create_app(), threaded=True)
+    except (OSError, SystemExit) as exc:
+        if isinstance(exc, SystemExit) and exc.code != 1:
+            raise
+        if _existing_workbench(url):
+            print(f"工作台已在运行：{url}")
+            webbrowser.open(url)
+            return
+        raise SystemExit(
+            f"工作台无法监听 {host}:{port}，请检查端口占用和权限，或设置 OMG_THS_WEB_PORT 后重试"
+        ) from exc
+    print(f"同花顺自选工作台：{url}")
+    print("按 Ctrl+C 停止。账号与 Cookie 不会写入页面或仓库。")
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
