@@ -56,6 +56,13 @@ omg chat --skill omg-theme-research    # 强制挂载主题研究
 
 两种方式挂载后，skill 会把取证流程注入 system（按需调本地行情 tools：mood / style / rot / crowd / etf / hot / strength / leaders / list / rank / theme / wencai / watch_advice），并同时打开 research（更多 tool 预算）。日复盘的内容模板为：结论 / 依据 / 涨跌榜 / 近期强势 / 自选操作建议 / 风险 / 操作建议 / 关注建议 / 底部启动 / 推荐关注。其中 `leaders` 专门做 S 点：取近 10 日涨幅前 N 的题材龙头，用当日开/高/低/收算最大涨幅、收盘涨幅、回落 pp、触板开板，输出「未触发 / S点预警 / S点确认（分时）」，补收盘宽度看不到的龙头负反馈。
 
+日复盘首次提问会一次取齐 10 项行情，再由模型按主线和候选补查龙头、问财、新闻。普通追问沿用上下文。批量行情独立于 research 的 16 次补充工具额度。轮动首批每组给前 10 名与总数，`rot` 可取完整明细。单轮共享同源行情，已完成交易日的情绪四池保存在用户数据目录的 `mood_history.json`，当天不落盘。现有行情工具仍有进程内短缓存，默认 300 秒。
+
+```sh
+python -m stocks.ai.daily_review  # 只取行情，标准输出含自选数据，耗时输出到 stderr
+OMG_REVIEW_TIMING=1 python main_controller.py chat "今日复盘"  # 用项目 Python 查看行情与模型耗时
+```
+
 ### 5. 日复盘 HTML（默认交付）
 
 日复盘默认交付固定版式 HTML，不再把 Markdown 全文当最终结果。HTML 外壳与样式在 `stocks/templates/daily_review.html`，渲染器：

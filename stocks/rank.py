@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -185,20 +186,22 @@ def _fetch_spot() -> pd.DataFrame:
     """东财沪深 A 股现货（push2delay；自建 Session 已禁用环境代理）。"""
     errors: list[str] = []
     frames: list[pd.DataFrame] = []
-    session = _em_spot_session()
-    for label, fs in (("sh", _FS_SH), ("sz", _FS_SZ)):
-        try:
-            part = _fetch_em_spot_board(fs, session=session)
-            if part is not None and not part.empty:
-                frames.append(part)
-            else:
-                errors.append(f"{label}:empty")
-        except Exception as exc:
-            errors.append(f"{label}:{exc}")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sh = pool.submit(_fetch_em_spot_board, _FS_SH)
+        sz = pool.submit(_fetch_em_spot_board, _FS_SZ)
+        for label, task in (("sh", sh), ("sz", sz)):
+            try:
+                part = task.result()
+                if part is not None and not part.empty:
+                    frames.append(part)
+                else:
+                    errors.append(f"{label}:empty")
+            except Exception as exc:
+                errors.append(f"{label}:{exc}")
     if len(frames) == 2:
         return pd.concat(frames, ignore_index=True)
     try:
-        whole = _fetch_em_spot_board(_FS_HS, session=session)
+        whole = _fetch_em_spot_board(_FS_HS)
     except Exception as exc:
         errors.append(f"all:{exc}")
         whole = None

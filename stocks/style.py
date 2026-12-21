@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 import adata
 import pandas as pd
 
+from stocks.review_data import shared
 from stocks.util import env_int, recent_date
 
 STATE_TECH = "科技虹吸"
@@ -246,11 +248,13 @@ def fetch_index_close(index_code: str, start_date: str) -> pd.Series:
 def fetch_style_closes(calendar_days: int = LOOKBACK_CALENDAR) -> dict[str, pd.Series]:
     start = recent_date(calendar_days)
     out: dict[str, pd.Series] = {}
-    for key, code, _name in INDEX_META:
-        try:
-            out[key] = fetch_index_close(code, start)
-        except Exception:
-            out[key] = pd.Series(dtype=float)
+    with ThreadPoolExecutor(max_workers=len(INDEX_META)) as pool:
+        pending = {key: pool.submit(fetch_index_close, code, start) for key, code, _ in INDEX_META}
+        for key, task in pending.items():
+            try:
+                out[key] = task.result()
+            except Exception:
+                out[key] = pd.Series(dtype=float)
     return out
 
 
@@ -346,7 +350,7 @@ def print_style_report(
 def analyze(days: Optional[int] = None) -> dict[str, Any]:
     n = days if days is not None else env_int("OMG_STYLE_DAYS", DEFAULT_DAYS)
     print("获取风格指数（adata）...")
-    closes = fetch_style_closes()
+    closes = shared(fetch_style_closes)
     for key, code, name in INDEX_META:
         series = closes.get(key)
         status = f"{len(series)}日" if series is not None and not series.empty else "失败"

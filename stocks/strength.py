@@ -62,7 +62,6 @@ import datetime
 import math
 import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -70,6 +69,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from stocks.universe import A_SHARE_CODE_PREFIXES, GROWTH_BOARD_CODE_PREFIXES
+from stocks.review_data import shared
 from stocks.util import finite_float
 
 # ---------------------------------------------------------------- 标签常量
@@ -144,7 +144,7 @@ _EM_HOSTS = (
     "push2.eastmoney.com",
 )
 _EM_PATH = "/api/qt/clist/get"
-_HTTP_TIMEOUT = 15
+_HTTP_TIMEOUT = 6
 
 _BOARD_FIELDS = (
     "f12,f13,f14,f2,f3,f6,f8,f10,f24,f25,f104,f105,f109,f124,f127,f128,f136,f140,f160"
@@ -184,7 +184,6 @@ _BREADTH_WIDE_MIN = 0.60
 _BREADTH_NARROW_MAX = 0.40
 
 _LEADER_RANK = 3
-_KLINE_LOOKBACK_DAYS = 180
 
 # 底部启动初筛（与「近期强势」互补：已走强的多在异动口径内，可参与的多是刚离底的）
 _BOTTOM_SCAN_FID = "f127"  # 按 3 日涨幅枚举全市场（启动是几天的事）
@@ -357,7 +356,6 @@ def _em_page(
     fid: str = "f12",
     pn: int = 1,
     pz: int = _PAGE_SIZE,
-    attempts: int = 2,
 ) -> tuple[list, Optional[int]]:
     """拉取东财 clist 单页；多主机回退，成功后记住可用主机。
 
@@ -366,37 +364,35 @@ def _em_page(
     """
     last_error = None
     for host in _host_order():
-        for attempt in range(attempts):
+        try:
+            resp = _session().get(
+                f"https://{host}{_EM_PATH}",
+                params={
+                    "pn": pn,
+                    "pz": pz,
+                    "po": 1,
+                    "np": 1,
+                    "fltt": 2,
+                    "invt": 2,
+                    "fid": fid,
+                    "fs": fs,
+                    "fields": fields,
+                },
+                timeout=_HTTP_TIMEOUT,
+            )
+            resp.raise_for_status()
+            payload = (resp.json() or {}).get("data")
+            if payload is None:
+                raise RuntimeError("clist 无 data")
+            total = payload.get("total")
             try:
-                resp = _session().get(
-                    f"https://{host}{_EM_PATH}",
-                    params={
-                        "pn": pn,
-                        "pz": pz,
-                        "po": 1,
-                        "np": 1,
-                        "fltt": 2,
-                        "invt": 2,
-                        "fid": fid,
-                        "fs": fs,
-                        "fields": fields,
-                    },
-                    timeout=_HTTP_TIMEOUT,
-                )
-                resp.raise_for_status()
-                payload = (resp.json() or {}).get("data")
-                if payload is None:
-                    raise RuntimeError("clist 无 data")
-                total = payload.get("total")
-                try:
-                    total = int(total)
-                except (TypeError, ValueError):
-                    total = None
-                _HOST_STATE["preferred"] = host
-                return _normalize_em_diff(payload.get("diff")), total
-            except Exception as exc:
-                last_error = f"{host}:{type(exc).__name__}"
-                time.sleep(0.4 * (attempt + 1))
+                total = int(total)
+            except (TypeError, ValueError):
+                total = None
+            _HOST_STATE["preferred"] = host
+            return _normalize_em_diff(payload.get("diff")), total
+        except Exception as exc:
+            last_error = f"{host}:{type(exc).__name__}"
     raise RuntimeError(f"东财 clist 拉取失败(fs={fs} pn={pn}): {last_error}")
 
 
@@ -1951,7 +1947,7 @@ def fetch_style_info() -> dict:
     """复用 stocks.style 的指数链路，产出风格标签与沪深300 多周期基准。"""
     from stocks import style as style_mod
 
-    closes = style_mod.fetch_style_closes()
+    closes = shared(style_mod.fetch_style_closes)
     feat = style_mod.compute_style_features(closes)
     state, reasons = style_mod.classify_style(feat)
     frame = feat.get("frame")
@@ -1986,7 +1982,7 @@ def _fetch_zt_rows(quote_date: Optional[str]) -> list:
     from stocks.util import force_direct_http
 
     with force_direct_http():
-        frame = ak.stock_zt_pool_em(date=str(quote_date).replace("-", ""))
+        frame = shared(ak.stock_zt_pool_em, date=str(quote_date).replace("-", ""))
     return frame.to_dict(orient="records") if frame is not None and not frame.empty else []
 
 
@@ -2048,16 +2044,16 @@ def _fetch_members(board_codes: list, errors: list) -> dict:
 
 def _fetch_tech_map(codes: list, tech_map: dict, errors: list) -> None:
     """按候选池限额逐只精算日线（复用 watch_advice 的新浪链路），结果就地写入 tech_map。"""
-    missing = [code for code in codes if code not in tech_map]
+    missing = [code for code in dict.fromkeys(codes) if code not in tech_map]
     if not missing:
         return
     from stocks import watch_advice as watch_advice_mod
     from stocks.util import recent_date
 
-    start = recent_date(_KLINE_LOOKBACK_DAYS)
+    start = recent_date(watch_advice_mod._KLINE_LOOKBACK_DAYS)
     with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
         futures = {
-            pool.submit(watch_advice_mod._fetch_tech_for_code, code, start=start): code
+            pool.submit(shared, watch_advice_mod._fetch_tech_for_code, code, start=start): code
             for code in missing
         }
         for fut in as_completed(futures):
@@ -2165,12 +2161,14 @@ def analyze(
     # —— 1) 板块截面 ——
     raw_boards = dict(board_rows or {})
     if board_rows is None:
-        for kind in ("concept", "industry"):
-            try:
-                raw_boards[kind] = fetch_board_rows(kind)
-            except Exception as exc:
-                raw_boards[kind] = []
-                errors.append(f"board:{kind}:{type(exc).__name__}")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pending = {k: pool.submit(fetch_board_rows, k) for k in ("concept", "industry")}
+            for kind, task in pending.items():
+                try:
+                    raw_boards[kind] = task.result()
+                except Exception as exc:
+                    raw_boards[kind] = []
+                    errors.append(f"board:{kind}:{type(exc).__name__}")
     concept_records_all = _records(raw_boards.get("concept"), board_record)
     concept_records = [r for r in concept_records_all if _is_theme_concept(r["name"])]
     n_concepts_excluded = len(concept_records_all) - len(concept_records)
@@ -2341,10 +2339,19 @@ def analyze(
     theme_of, cluster_order, _key_map = _prepare_theme_maps(themes, clusters, theme_rows)
 
     # —— 6) 个股候选与精算 ——
-    market_rows = market_top_rows
-    if market_rows is None:
-        # 页内失败由函数内部降级并记 errors（部分成功时取到的行仍可用）。
+    market_rows, raw_bottom = market_top_rows, bottom_rows
+    if market_rows is None and raw_bottom is None:
+        # 两组分页独立，仍按强势、底部的顺序合并失败信息。
+        bottom_errors = []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            scan = pool.submit(fetch_market_scan, bottom_errors)
+            market_rows = fetch_market_top(errors)
+            raw_bottom = scan.result()
+        errors.extend(bottom_errors)
+    elif market_rows is None:
         market_rows = fetch_market_top(errors)
+    elif raw_bottom is None:
+        raw_bottom = fetch_market_scan(errors)
     if blocked_codes:
         market_rows = [
             r for r in market_rows if str(r.get("f12") or "").strip() not in blocked_codes
@@ -2355,9 +2362,6 @@ def analyze(
     )
 
     # —— 6b) 底部启动（与强势榜互补：已走强的多在异动口径内，可参与的多是刚离底）——
-    raw_bottom = bottom_rows
-    if raw_bottom is None:
-        raw_bottom = fetch_market_scan(errors)
     bottom_pool = [
         r
         for r in _records(raw_bottom, stock_record)

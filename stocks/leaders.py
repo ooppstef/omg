@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 import datetime
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from stocks import review_data
 from stocks.util import finite_float, recent_date
 
 DEFAULT_THEME = "机器人"
@@ -56,10 +58,14 @@ def _ret10_of(row: dict) -> Optional[float]:
 
 
 def _fetch_frame(code: str, *, days: int = 40) -> pd.DataFrame:
-    from stocks.watch_advice import _fetch_kline_akshare
+    from stocks.watch_advice import _KLINE_LOOKBACK_DAYS, _fetch_kline_akshare
 
-    start = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
-    return _fetch_kline_akshare(code, start=start)
+    start = recent_date(days)
+    if not review_data.active():
+        return _fetch_kline_akshare(code, start=start)
+    # 与自选、强势共用前复权日线，仍只认可龙头窗口内的交易日。
+    frame = review_data.shared(_fetch_kline_akshare, code, start=recent_date(_KLINE_LOOKBACK_DAYS))
+    return frame if frame.empty else frame.loc[frame["trade_date"] >= start]
 
 
 def build_item(
@@ -219,16 +225,21 @@ def analyze(theme: str = DEFAULT_THEME, top: int = DEFAULT_TOP) -> dict[str, Any
 
     items: list[dict[str, Any]] = []
     errors: list[str] = []
-    for row in rows[:top]:
-        raw_code = str(row.get("股票代码") or "")
-        code = raw_code.split(".")[0].strip()
+    candidates = [
+        (str(row.get("股票代码") or "").split(".")[0].strip(), row) for row in rows[:top]
+    ]
+    codes = dict.fromkeys(code for code, _ in candidates if _supported_code(code))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        frames = {code: pool.submit(_fetch_frame, code) for code in codes}
+
+    for code, row in candidates:
         name = str(row.get("股票简称") or "").strip()
-        if not _supported_code(code):
+        if code not in frames:
             errors.append(f"{name or code}:代码不支持（北交所/非沪深 A 股）")
             continue
         ret10 = _ret10_of(row)
         try:
-            frame = _fetch_frame(code)
+            frame = frames[code].result()
         except Exception as exc:  # 单只失败不拖垮整组
             errors.append(f"{name or code}:日线失败 {type(exc).__name__}")
             continue

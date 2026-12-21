@@ -4,7 +4,7 @@
 
 当用户说「今日复盘 / 帮我复盘 / 复盘一下 / 今天怎么看 / 做个日复盘 / 做个复盘」时：
 
-1. 先按 `stocks/ai/bundled_skills/omg-daily-review/SKILL.md` 取证（mood / style / rot / crowd / etf / hot / strength / list / rank / watch_advice，必要时 wencai / web_search）。
+1. 按 `stocks/ai/bundled_skills/omg-daily-review/SKILL.md` 取证。在项目根目录执行一次 `python -m stocks.ai.daily_review` 批量获取 10 项行情。已有本轮结果时直接复用，再按主线和候选补 `leaders`、`wencai` 和最新 `web_search`。
 2. 最终交付物是 **HTML 文件**，不是聊天里的 Markdown 全文；Markdown 只作为内容草稿。
 3. 用固定外壳渲染：
 

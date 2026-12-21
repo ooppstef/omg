@@ -12,7 +12,8 @@ import requests
 from stocks import tags
 from stocks.quote import clean_numeric, parse_date_series
 from stocks.universe import A_SHARE_CODE_PREFIXES
-from stocks.util import env_int, finite_float, fmt_chg, recent_date
+from stocks.review_data import shared
+from stocks.util import env_int, finite_float, fmt_chg, force_direct_http, recent_date
 
 # 行业拥挤度：东财行业板块（BK）。
 # 历史 K 线走 push2his；若当前网络不可用，则用「同名」同花顺行业指数（881）作成交额代理
@@ -232,15 +233,12 @@ def fetch_board_frame_em(bk_code: str, start_date: str) -> pd.DataFrame:
 
 
 def fetch_board_frame_ths(index_code: str, start_date: str) -> pd.DataFrame:
-    """同花顺行业/板块日线；失败重试一次。"""
-    df = None
-    for _ in range(2):
-        try:
-            df = adata.stock.market.get_market_concept_ths(index_code=index_code)
-            if df is not None and not df.empty:
-                break
-        except Exception:
-            df = None
+    """同花顺行业/板块日线，限流时跳过，避免叠加 adata 的重试。"""
+    try:
+        with force_direct_http(fail_on_limit=True):
+            df = shared(adata.stock.market.get_market_concept_ths, index_code=index_code)
+    except Exception:
+        df = None
     return _clip_history(_normalize_ohlcv(df), start_date)
 
 
@@ -431,7 +429,7 @@ def _fetch_concept_top_stocks(index_code: str, top_n: int = 3) -> list:
     if not constituents:
         # 兜底：若有 ths_code 场景外单独调用时，尝试同花顺成分
         try:
-            df = adata.stock.info.concept_constituent_ths(index_code=index_code)
+            df = shared(adata.stock.info.concept_constituent_ths, index_code=index_code)
         except Exception:
             return []
         if df is None or df.empty or "stock_code" not in df.columns:
@@ -572,14 +570,15 @@ def scan_concept_crowding(top: int = 15, workers=None, exclude=None, top_stocks:
 
     exclude_set = INDUSTRY_EXCLUDE | set(exclude or [])
     start = history_start_date(MAX_HISTORY_YEARS)
-    print("获取全市场成交额...")
-    market_amount = fetch_market_amount(start)
+    print("获取全市场成交额与东财行业列表（与同花顺同名交集）...")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        industries = pool.submit(list_industries)
+        market_amount = fetch_market_amount(start)
     if market_amount.empty:
         print("全市场成交额获取失败")
         return []
 
-    print("获取东财行业列表（与同花顺同名交集）...")
-    industry_df = list_industries()
+    industry_df = industries.result()
     if industry_df is None or industry_df.empty:
         print("获取行业列表失败（东财或同花顺列表不可用）")
         return []

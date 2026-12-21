@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Optional
 
+from stocks import review_data
+from stocks.ai import daily_review
 from stocks.ai import skills as ai_skills
 from stocks.ai import tools as ai_tools
 from stocks.ai.llm import ConfigError, client as llm_client
@@ -33,7 +37,7 @@ SYSTEM = """你是 A 股行情助手，运行在 omg chat 中。
 """
 
 SYSTEM_RESEARCH = """当前为 research 模式：
-1. 先规划维度，再尽量多调用 tools / web_search 取证，缺口再补调；先做时点对齐，再综合，旧日与盘中数据分别标注。
+1. 先核对已有证据和数据时点，批量调用互相独立的 tools / web_search 补证，旧日与盘中数据分别标注。
 2. 未启用 HTML 交付 skill 时，最终输出默认五节：## 结论 / ## 依据 / ## 风险 / ## 操作建议 / ## 关注建议；仅当 skill 要求独立涨跌榜点评时，在依据与风险之间增加 ## 涨跌榜，且勿把 rank 细节嵌进依据；若 skill 要求近期强势，在涨跌榜（若有）之后增加 ## 近期强势（strength 取证：结构 regime + 跨行业主题线 + 个股强度 + 剩余空间 space / 操作口径 action + 退潮侧，每条挂数字，归因只写同向/可能相关，action 不写成买卖建议；有主线时先调 leaders 检查 S 点：分时龙头/开板，收盘宽度只作滞后确认）；若 skill 要求自选操作建议，在涨跌榜（若有）与风险之间增加 ## 自选操作建议（逐票七维：技术 / 空间与口径 / 资金 / 最新逻辑面 / 板块 / 板走势 / 大盘 + 倾向；证据来自 watch_advice，strength 覆盖时引 space/pullback/action/main_inflow）；若 skill 要求底部启动与推荐关注，放在关注建议之后：先 `## 底部启动`（strength.bottom 的启动票，按 launch 标志分排序，≤10 只），再 `## 推荐关注`（其余观察票，两节合计 ≤10 只且不重复同一只票；**对象必须是票，板块/线只能作为理由之一**；与关注建议的指标清单区分；跌侧仅高门槛且须写牵动机制）；其他 skill 仍按其模板（例如主题研究可将 rank 留在依据）。注明用过的 tool。若 skill 明确要求 HTML 交付，以 skill 的 HTML 要求为准。
 3. 密度：结论 3～5 句；依据每维 2～4 句（含量价一句若有证据）；涨跌榜（若有）3～6 句主题归类；近期强势（若有）1 句 regime + 1～3 条主题线（含加速/退潮）+ 2～4 只个股（含剩余空间与低吸/追高口径）+ 退潮侧，每条挂数字；自选操作建议（若有）每票一小段且技术必含量能、逻辑面须最新核实（查不到写缺口）；风险 3～5 条；操作建议 3～5 条；关注建议 3～5 条（指标/条件，禁止个股清单）；底部启动 + 推荐关注（若有）合计 0～10 只或明示暂无。
 4. 操作建议=基于证据的行为倾向（如不宜追拥挤科技、可偏向红利/防御观察、等待情绪拐点确认等），不要写成买卖点。
@@ -110,16 +114,14 @@ def _message_text(msg) -> str:
     return (reasoning or "").strip()
 
 
-def _final_text(oai, model: str, messages: list[dict]) -> str:
+def _completion(oai, model, messages, *, timing, **options):
+    started = time.perf_counter()
     resp = oai.chat.completions.create(
-        model=model,
-        messages=trim_messages(messages),
-        max_tokens=MAX_COMPLETION_TOKENS,
+        model=model, messages=messages, max_tokens=MAX_COMPLETION_TOKENS, **options
     )
-    final = resp.choices[0].message
-    text = _message_text(final)
-    messages.append(_assistant_message(final))
-    return text
+    if timing:
+        print(f"模型耗时 {time.perf_counter() - started:.2f}s", file=sys.stderr)
+    return resp.choices[0].message
 
 
 def ask_once(
@@ -129,23 +131,45 @@ def ask_once(
     *,
     research: bool = False,
     max_tool_calls: Optional[int] = None,
+    daily: bool = False,
 ) -> str:
     """单轮用户问题的 tool loop，返回最终助手文本。会原地追加 messages。"""
     limit = max_tool_calls
     if limit is None:
         limit = MAX_TOOLS_RESEARCH if research else MAX_TOOLS
     tool_schemas = ai_tools.schemas()
-    used = 0
+    if not daily:
+        return _tool_loop(oai, model, messages, tool_schemas, limit)
 
+    timing = os.getenv("OMG_REVIEW_TIMING") == "1"
+    with review_data.snapshot():
+        evidence = daily_review.collect(timing=timing)
+        messages.extend([
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{
+                    "id": "daily_market",
+                    "type": "function",
+                    "function": {"name": "daily_review", "arguments": "{}"},
+                }],
+            },
+            {"role": "tool", "tool_call_id": "daily_market", "content": ai_tools.dumps(evidence)},
+        ])
+        # 只为补证、失败项和可展开的轮动明细保留函数定义。
+        done = {
+            name for name, result in evidence.items()
+            if name != "rot" and ai_tools.complete(result)
+        }
+        remaining = [s for s in tool_schemas if s["function"]["name"] not in done]
+        return _tool_loop(oai, model, messages, remaining, limit, timing=timing)
+
+
+def _tool_loop(oai, model, messages, tool_schemas, limit, *, timing=False):
+    used = 0
     while True:
         messages[:] = trim_messages(messages)
-        resp = oai.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=tool_schemas,
-            max_tokens=MAX_COMPLETION_TOKENS,
-        )
-        msg = resp.choices[0].message
+        msg = _completion(oai, model, messages, tools=tool_schemas, timing=timing)
         if not msg.tool_calls:
             text = _message_text(msg)
             messages.append(_assistant_message(msg))
@@ -168,6 +192,7 @@ def ask_once(
             else:
                 pending.append((i, tc, args))
 
+        started = time.perf_counter()
         if len(pending) == 1:
             i, tc, args = pending[0]
             results[i] = ai_tools.call(tc.function.name, args)
@@ -191,6 +216,9 @@ def ask_once(
                                 "error": str(e),
                             }
 
+        if timing and pending:
+            print(f"补证 {len(pending)} 项耗时 {time.perf_counter() - started:.2f}s", file=sys.stderr)
+
         for i, tc in enumerate(tool_calls):
             messages.append(
                 {
@@ -201,10 +229,19 @@ def ask_once(
             )
 
         if used >= limit:
-            return _final_text(oai, model, messages)
+            final = _completion(oai, model, trim_messages(messages), timing=timing)
+            messages.append(_assistant_message(final))
+            return _message_text(final)
 
 
 def _skill_system(skill: dict[str, str]) -> dict[str, str]:
+    body = skill["body"]
+    if skill["name"] == "omg-daily-review":
+        # 内置文档同时供本地助手阅读，聊天时略去触发词和启动示例。
+        intro, _, rest = body.partition("## When to Use")
+        _, heading, evidence = rest.partition("## 取证维度")
+        if heading:
+            body = intro + heading + evidence.partition("## 示例触发")[0]
     return {
         "role": "system",
         "content": (
@@ -213,7 +250,7 @@ def _skill_system(skill: dict[str, str]) -> dict[str, str]:
             "不要再执行 omg CLI、run_once，或 import stocks.ai.tools。"
             "以下文档里的「如何启动 / When to Use / CLI 示例」仅供人类参考；"
             "请按其中的取证维度/流程、综合规则与输出模板执行。\n\n"
-            f"{skill['body']}"
+            f"{body}"
         ),
     }
 
@@ -231,13 +268,10 @@ def _ensure_research_system(messages: list[dict]) -> None:
 
 
 def _attach_skill(messages: list[dict], skill: dict[str, str]) -> None:
-    marker = f"已启用 skill「{skill.get('name', '')}」"
-    if any(
-        m.get("role") == "system" and marker in (m.get("content") or "")
-        for m in messages
-    ):
-        return
-    messages.append(_skill_system(skill))
+    if skill.get("name") == "omg-daily-review":
+        messages.append({"role": "system", "content": SYSTEM_HTML_REVIEW})
+    if skill.get("body"):
+        messages.append(_skill_system(skill))
 
 
 def _bootstrap(
@@ -252,10 +286,8 @@ def _bootstrap(
     messages: list[dict] = [{"role": "system", "content": SYSTEM}]
     if research:
         messages.append({"role": "system", "content": SYSTEM_RESEARCH})
-    if skill and skill.get("name") == "omg-daily-review":
-        messages.append({"role": "system", "content": SYSTEM_HTML_REVIEW})
-    if skill and skill.get("body"):
-        messages.append(_skill_system(skill))
+    if skill:
+        _attach_skill(messages, skill)
     return oai, model, messages, research
 
 
@@ -300,8 +332,9 @@ def run_once(
     loaded = ai_skills.resolve(skill, text)
     oai, model, messages, research = _bootstrap(research, skill=loaded)
     messages.append({"role": "user", "content": text})
-    answer = ask_once(oai, model, messages, research=research)
-    if loaded and loaded.get("name") == "omg-daily-review":
+    daily = bool(loaded and loaded["name"] == "omg-daily-review")
+    answer = ask_once(oai, model, messages, research=research, daily=daily)
+    if daily:
         path = _deliver_html_review(answer)
         if path:
             return f"已生成 HTML 日复盘：{path}"
@@ -357,9 +390,11 @@ def run(
                 user_text = failed_text
                 print("（重试上一条输入）", flush=True)
 
-            # 无 CLI 首问时：第一条用户输入再尝试自动挂 skill
+            # 首次启用或再次明确要求日复盘才整批取数，普通追问沿用对话上下文。
+            first_turn = not any(m["role"] == "user" for m in messages)
+            triggered = ai_skills.resolve(None, user_text) if not first_turn or not loaded else None
             if loaded is None and not explicit_skill:
-                loaded = ai_skills.resolve(None, user_text)
+                loaded = triggered
                 if loaded:
                     _attach_skill(messages, loaded)
                     if ai_skills.wants_research(loaded):
@@ -370,7 +405,11 @@ def run(
             messages.append({"role": "user", "content": user_text})
             print("…", flush=True)
             try:
-                answer = ask_once(oai, model, messages, research=research)
+                daily = bool(
+                    loaded and loaded["name"] == "omg-daily-review"
+                    and (first_turn or (triggered and triggered["name"] == loaded["name"]))
+                )
+                answer = ask_once(oai, model, messages, research=research, daily=daily)
             except KeyboardInterrupt:
                 print()
                 return 0

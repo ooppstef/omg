@@ -3,6 +3,8 @@ import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 
+from stocks.ana import concept_history
+from stocks.review_data import shared
 from stocks.universe import A_SHARE_CODE_PREFIXES
 from stocks.util import env_int, finite_float, recent_date
 
@@ -50,8 +52,8 @@ _SCORING = {
     "warming_w_volume": 0.15,
 }
 
-CONCEPT_WORKERS = env_int("OMG_ROT_CONCEPT_WORKERS", 20)
-STOCK_WORKERS = env_int("OMG_ROT_STOCK_WORKERS", 20)
+CONCEPT_WORKERS = env_int("OMG_ROT_CONCEPT_WORKERS", 8)
+STOCK_WORKERS = env_int("OMG_ROT_STOCK_WORKERS", 8)
 
 get_recent_date = recent_date
 
@@ -219,21 +221,8 @@ def _match_hot_row(target, hot_by_code, hot_by_name):
     )
 
 
-def _pullback_volume_score(strength_df):
-    """回流量能加分：偏好缩量企稳，惩罚弱势放量。"""
-    clean = _clean_strength_frame(strength_df)
-    if clean.empty:
-        return {
-            "score": 0.0,
-            "recent_amount_ratio": 1.0,
-            "recent_mean_strength": 0.0,
-            "latest_strength": 0.0,
-            "prev_strength": 0.0,
-            "reengage": False,
-            "weak_expansion": False,
-        }
-
-    tail = clean.sort_values("trade_date").tail(LOOKBACK).copy()
+def _pullback_volume_score(tail):
+    """回流量能加分。输入为已清洗并按日期排序的非空回流窗口。"""
     recent = tail.tail(RECENT_DAYS)
     prior = tail.iloc[:-RECENT_DAYS] if len(tail) > RECENT_DAYS else tail
 
@@ -276,33 +265,10 @@ def _pullback_volume_score(strength_df):
     }
 
 
-def _warming_volume_score(strength_df):
-    """升温量能加分：偏好强度抬升时量能同步扩张。"""
-    clean = _clean_strength_frame(strength_df)
-    if clean.empty:
-        return {
-            "score": 0.0,
-            "latest_vs_median": 1.0,
-            "latest_vs_first": 1.0,
-            "strength_slope": 0.0,
-            "expanding": False,
-            "contracting": False,
-        }
-
-    tail = clean.sort_values("trade_date").tail(WARM_DAYS).copy()
+def _warming_volume_score(tail):
+    """升温量能加分。输入为已清洗并按日期排序的非空升温窗口。"""
     amounts = tail["amount"]
     strengths = tail["daily_strength"]
-
-    if amounts.empty:
-        return {
-            "score": 0.0,
-            "latest_vs_median": 1.0,
-            "latest_vs_first": 1.0,
-            "strength_slope": 0.0,
-            "expanding": False,
-            "contracting": False,
-        }
-
     latest_amount = float(amounts.iloc[-1])
     first_amount = float(amounts.iloc[0]) if len(amounts) >= 1 else latest_amount
     median_amount = float(amounts.median()) if not amounts.empty else latest_amount
@@ -401,16 +367,7 @@ def stock_confirm(stock_df, expected_count=None):
     }
 
 
-def pullback_score(strength_df, hot_row, feat):
-    """回流优先分数：前强后调 + 缩量企稳确认。"""
-    if strength_df is None or strength_df.empty:
-        return {"score": 0.0, "gate_passed": False, "was_strong": False}
-
-    tail = _clean_strength_frame(strength_df).sort_values(
-        "trade_date"
-    ).tail(LOOKBACK)
-    if tail.empty:
-        return {"score": 0.0, "gate_passed": False, "was_strong": False}
+def _pullback_metrics(tail):
     s = tail["daily_strength"]
     prior = s.iloc[:-RECENT_DAYS] if len(s) > RECENT_DAYS else s
     recent = s.tail(RECENT_DAYS)
@@ -423,10 +380,8 @@ def pullback_score(strength_df, hot_row, feat):
     recent_mean = float(recent.mean()) if not recent.empty else 0.0
     recent_min = float(recent.min()) if not recent.empty else 0.0
     volume_res = _pullback_volume_score(tail)
-    volume_s = volume_res["score"]
-
     s = _SCORING
-    score = (
+    base = (
         _clamp(
             strong_days / 2.0 * s["pullback_strong_days_scale"]
             + max_s / 5.0 * s["pullback_max_s_scale"]
@@ -440,9 +395,6 @@ def pullback_score(strength_df, hot_row, feat):
             * s["pullback_recent_min_scale"]
         )
         * s["pullback_w_recent"]
-        + _stock_score(feat) * s["pullback_w_stock"]
-        + _heat_score(hot_row) * s["pullback_w_heat"]
-        + volume_s * s["pullback_w_volume"]
     )
 
     gate = (
@@ -451,29 +403,39 @@ def pullback_score(strength_df, hot_row, feat):
         and recent_min > s["pullback_gate_recent_min"]
     )
 
-    return {
-        "score": round(_clamp(score), 2),
+    return base, {
         "gate_passed": gate,
         "was_strong": was_strong,
         "strong_days": strong_days,
         "recent_mean": round(recent_mean, 2),
-        "volume_score": volume_s,
+        "volume_score": volume_res["score"],
         "recent_amount_ratio": volume_res["recent_amount_ratio"],
         "reengage": volume_res["reengage"],
         "weak_expansion": volume_res["weak_expansion"],
     }
 
 
-def warming_score(strength_df, hot_row, feat):
-    """升温接力分数：强度抬升 + 量能共振。"""
-    if strength_df is None or strength_df.empty:
-        return {"score": 0.0}
+def _pullback_score(metrics, hot_row, feat):
+    base, details = metrics
+    s = _SCORING
+    score = (
+        base
+        + _stock_score(feat) * s["pullback_w_stock"]
+        + _heat_score(hot_row) * s["pullback_w_heat"]
+        + details["volume_score"] * s["pullback_w_volume"]
+    )
+    return {"score": round(_clamp(score), 2), **details}
 
-    tail = _clean_strength_frame(strength_df).sort_values(
-        "trade_date"
-    ).tail(WARM_DAYS)
+
+def pullback_score(strength_df, hot_row, feat):
+    """回流优先分数：前强后调 + 缩量企稳确认。"""
+    tail = _clean_strength_frame(strength_df).sort_values("trade_date").tail(LOOKBACK)
     if tail.empty:
-        return {"score": 0.0}
+        return {"score": 0.0, "gate_passed": False, "was_strong": False}
+    return _pullback_score(_pullback_metrics(tail), hot_row, feat)
+
+
+def _warming_metrics(tail):
     s = tail["daily_strength"]
     amt = tail["amount"]
 
@@ -489,25 +451,35 @@ def warming_score(strength_df, hot_row, feat):
     first_r = latest_amt / first_amt if first_amt else 1.0
     amt_s = _clamp((max(med_r, first_r) - 1.0) * 100.0)
     volume_res = _warming_volume_score(tail)
-    volume_s = volume_res["score"]
-
-    s = _SCORING
-    score = (
-        slope_s * s["warming_w_slope"]
-        + amt_s * s["warming_w_amount"]
-        + _heat_score(hot_row) * s["warming_w_heat"]
-        + _stock_score(feat) * s["warming_w_stock"]
-        + volume_s * s["warming_w_volume"]
-    )
-    return {
-        "score": round(_clamp(score), 2),
+    base = slope_s * _SCORING["warming_w_slope"] + amt_s * _SCORING["warming_w_amount"]
+    return base, {
         "slope": round(slope, 2),
-        "volume_score": volume_s,
+        "volume_score": volume_res["score"],
         "latest_vs_median": volume_res["latest_vs_median"],
         "latest_vs_first": volume_res["latest_vs_first"],
         "expanding": volume_res["expanding"],
         "contracting": volume_res["contracting"],
     }
+
+
+def _warming_score(metrics, hot_row, feat):
+    base, details = metrics
+    s = _SCORING
+    score = (
+        base
+        + _heat_score(hot_row) * s["warming_w_heat"]
+        + _stock_score(feat) * s["warming_w_stock"]
+        + details["volume_score"] * s["warming_w_volume"]
+    )
+    return {"score": round(_clamp(score), 2), **details}
+
+
+def warming_score(strength_df, hot_row, feat):
+    """升温接力分数：强度抬升 + 量能共振。"""
+    tail = _clean_strength_frame(strength_df).sort_values("trade_date").tail(WARM_DAYS)
+    if tail.empty:
+        return {"score": 0.0}
+    return _warming_score(_warming_metrics(tail), hot_row, feat)
 
 
 def classify(*, pull, warm, gate, was_strong):
@@ -522,7 +494,7 @@ def classify(*, pull, warm, gate, was_strong):
 def _get_benchmark(start_date, lookback_days=None):
     """获取沪深300基准涨跌幅。"""
     try:
-        df = adata.stock.market.get_market_index(index_code="000300", start_date=start_date)
+        df = shared(adata.stock.market.get_market_index, index_code="000300", start_date=start_date)
     except Exception as e:
         print(f"获取沪深300基准失败: {e}")
         return {}
@@ -562,28 +534,12 @@ def _fetch_concepts(all_concepts, start_date):
     def fetch_one(target):
         name = target["name"]
         index_code = target["index_code"]
-        if not name or not index_code:
-            return None
         try:
-            df = adata.stock.market.get_market_concept_ths(index_code=index_code)
+            df = shared(concept_history, index_code, start_date)
         except Exception as e:
             if "8开头的指数代码" in str(e):
                 return None
             return {"name": name, "index_code": index_code, "concept_code": target.get("concept_code"), "hist": None, "error": e}
-        if df is None or df.empty:
-            return None
-        df = df.copy()
-        if "trade_date" not in df.columns:
-            return None
-        parsed_dates = pd.to_datetime(
-            df["trade_date"], errors="coerce", format="mixed"
-        )
-        df = df.loc[parsed_dates.notna()].copy()
-        df["trade_date"] = parsed_dates.loc[
-            parsed_dates.notna()
-        ].dt.strftime("%Y-%m-%d")
-        df = df.drop_duplicates(subset=["trade_date"], keep="last")
-        df = df[df["trade_date"] >= start_date].sort_values("trade_date")
         if len(df) < 3:
             return None
         return {
@@ -641,7 +597,7 @@ def _get_stock_perf(stock_codes):
 def _fetch_stocks(code, top_n):
     """获取单个概念的成分股确认信息。"""
     try:
-        df = adata.stock.info.concept_constituent_ths(index_code=code)
+        df = shared(adata.stock.info.concept_constituent_ths, index_code=code)
     except Exception as e:
         print(f"获取成分股失败({code}): {e}")
         return stock_confirm(pd.DataFrame()), []
@@ -826,7 +782,7 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
     # 1. 概念池
     print("1. 获取全市场概念池...")
     try:
-        all_concepts = adata.stock.info.all_concept_code_ths()
+        all_concepts = shared(adata.stock.info.all_concept_code_ths)
     except Exception as e:
         print(f"获取概念池失败: {e}")
         return None
@@ -837,7 +793,7 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
     # 2. 热点榜（弱加权）
     print("2. 获取当日热点榜（仅作弱加权）...")
     try:
-        hot_df = adata.sentiment.hot.hot_concept_20_ths()
+        hot_df = shared(adata.sentiment.hot.hot_concept_20_ths)
     except Exception as e:
         print(f"获取热点榜失败，降级为无热点加权: {e}")
         hot_df = pd.DataFrame()
@@ -881,8 +837,11 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
             continue
 
         hot_row = _match_hot_row(cd, hot_by_code, hot_by_name)
-        pr = pullback_score(sdf, hot_row, empty_feat)
-        wr = warming_score(sdf, hot_row, empty_feat)
+        clean = _clean_strength_frame(sdf).sort_values("trade_date")
+        if clean.empty:
+            continue
+        pull = _pullback_metrics(clean.tail(LOOKBACK))
+        warm = _warming_metrics(clean.tail(WARM_DAYS))
 
         pending.append({
             "name": cd["name"],
@@ -890,7 +849,10 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
             "concept_code": cd.get("concept_code"),
             "code": cd["index_code"],
             "hot_row": hot_row,
-            "sdf": sdf, "pr": pr, "wr": wr,
+            "as_of": str(sdf.iloc[-1]["trade_date"])[:10],
+            "pull": pull, "warm": warm,
+            "pr": _pullback_score(pull, hot_row, empty_feat),
+            "wr": _warming_score(warm, hot_row, empty_feat),
         })
 
     # 5. 并发加载成分股确认
@@ -906,8 +868,8 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
         feat = sc["feat"] if sc else empty_feat
         tops = sc["tops"] if sc else []
 
-        pr = pullback_score(p["sdf"], p["hot_row"], feat)
-        wr = warming_score(p["sdf"], p["hot_row"], feat)
+        pr = _pullback_score(p["pull"], p["hot_row"], feat) if sc else p["pr"]
+        wr = _warming_score(p["warm"], p["hot_row"], feat) if sc else p["wr"]
 
         group = classify(pull=pr["score"], warm=wr["score"], gate=pr["gate_passed"], was_strong=pr["was_strong"])
 
@@ -919,7 +881,7 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
 
         results[group].append({
             "name": p["name"], "index_code": p["code"], "score": score,
-            "as_of": str(p["sdf"].iloc[-1]["trade_date"])[:10],
+            "as_of": p["as_of"],
             "reason": _reason(group, pr, wr, feat, p["hot_row"]),
             "pullback_score": pr["score"], "warming_score": wr["score"],
             "hot_rank": p["hot_row"].get("rank") if p["hot_row"] else None,

@@ -14,8 +14,9 @@ import adata
 import pandas as pd
 import requests
 
+from stocks.review_data import shared
 from stocks.quote import clean_numeric, parse_date_series
-from stocks.util import env_int, finite_float, fmt_chg, recent_date
+from stocks.util import env_int, finite_float, fmt_chg, force_direct_http, recent_date
 
 BENCH_CODE = "510300"
 STATE_START = "启动趋势"
@@ -812,7 +813,7 @@ def resolve_target_as_of(bench_frame: pd.DataFrame) -> str:
     prev = None
     if bench_frame is not None and not bench_frame.empty:
         prev = finite_float(bench_frame.iloc[-1].get("close"))
-    spot = fetch_etf_spot_em(BENCH_CODE, prev_close=prev)
+    spot = shared(fetch_etf_spot_em, BENCH_CODE, prev_close=prev)
     if not spot or spot.get("close") is None:
         return bench_last
     if spot.get("trade_date") != today:
@@ -894,7 +895,7 @@ def ensure_etf_as_of(
             if len(frame) >= 2
             else None
         )
-        spot = fetch_etf_spot_em(fund_code, prev_close=prev_close)
+        spot = shared(fetch_etf_spot_em, fund_code, prev_close=prev_close)
         if (
             not spot
             or spot.get("trade_date") != target_as_of
@@ -924,7 +925,7 @@ def ensure_etf_as_of(
     if prev_close is None or prev_close <= 0:
         return frame, meta
 
-    spot = fetch_etf_spot_em(fund_code, prev_close=prev_close)
+    spot = shared(fetch_etf_spot_em, fund_code, prev_close=prev_close)
     if not spot or spot.get("close") is None:
         return frame, meta
     if spot.get("trade_date") != target_as_of:
@@ -979,9 +980,10 @@ def ensure_etf_as_of(
 def fetch_etf_frame(fund_code: str, start_date: str) -> pd.DataFrame:
     empty = pd.DataFrame(columns=_EMPTY_COLS)
     try:
-        df = adata.fund.market.get_market_etf(
-            fund_code=str(fund_code), k_type=1, start_date=start_date
-        )
+        with force_direct_http(fail_on_limit=True):
+            df = adata.fund.market.get_market_etf(
+                fund_code=str(fund_code), k_type=1, start_date=start_date
+            )
         return _normalize_etf_frame(df, start_date)
     except Exception:
         return empty

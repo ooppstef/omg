@@ -4,26 +4,35 @@ import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from stocks.stock_models import StockCurrentPrice
 from stocks.industry_models import IndustryConcept
-from stocks.util import finite_float, recent_date
+from stocks import review_data
+from stocks.review_data import shared
+from stocks.util import finite_float, force_direct_http, recent_date
 
 get_recent_date = recent_date
 _finite_float = finite_float
 
 
-def _normalize_trade_dates(df):
+def _normalize_trade_dates(df, start_date=None):
     if df is None or df.empty or "trade_date" not in df.columns:
         return pd.DataFrame()
-    out = df.copy()
-    parsed = pd.to_datetime(
-        out["trade_date"], errors="coerce", format="mixed"
-    )
-    out = out.loc[parsed.notna()].copy()
-    out["trade_date"] = parsed.loc[parsed.notna()].dt.strftime("%Y-%m-%d")
+    parsed = pd.to_datetime(df["trade_date"], errors="coerce", format="mixed")
+    valid = parsed.notna()
+    if start_date is not None:
+        valid &= parsed >= start_date
+    out = df.loc[valid].copy()
+    out["trade_date"] = parsed.loc[valid].dt.strftime("%Y-%m-%d")
     return (
         out.drop_duplicates(subset=["trade_date"], keep="last")
         .sort_values("trade_date")
         .reset_index(drop=True)
     )
+
+
+def concept_history(index_code, start_date):
+    """热点与轮动使用同一段按日期排序、去重的概念日线。"""
+    with force_direct_http(fail_on_limit=True):
+        raw = adata.stock.market.get_market_concept_ths(index_code=index_code)
+    return _normalize_trade_dates(raw, start_date)
 
 
 def east_top_list(top=30, print_result=True):
@@ -48,7 +57,7 @@ def east_top_list(top=30, print_result=True):
 
 
 def hot_concept_ths(top=8, print_result=True):
-    res_df = adata.sentiment.hot.hot_concept_20_ths()
+    res_df = shared(adata.sentiment.hot.hot_concept_20_ths)
     industry_concepts = []
     for _, row in res_df.iterrows():
         industry_concepts.append(IndustryConcept.from_dict(row))
@@ -87,7 +96,7 @@ def _calculate_strength_scores(excess_returns, amounts):
 def _get_benchmark_returns(start_date, days=10, verbose=True):
     """获取沪深300过去N天涨幅"""
     try:
-        df = adata.stock.market.get_market_index(index_code='000300', start_date=start_date)
+        df = shared(adata.stock.market.get_market_index, index_code="000300", start_date=start_date)
         df = _normalize_trade_dates(df)
         if df.empty:
             return {}
@@ -125,11 +134,13 @@ def concept_strength_top10(days=10, top=10, print_result=True, exclude=None):
     """
     exclude_set = CONCEPT_EXCLUDE | set(exclude or [])
     start_date = get_recent_date(days + 15)
-    
+    # 标签的 5 日回退榜仍截取原窗口，但共用 10 日热点榜和轮动的行情。
+    history_start = get_recent_date(25) if days < 10 and review_data.active() else start_date
+
     # 获取概念列表和基准
     if print_result:
         print("获取概念列表...")
-    concept_df = adata.stock.info.all_concept_code_ths()
+    concept_df = shared(adata.stock.info.all_concept_code_ths)
     if concept_df is None or concept_df.empty:
         if print_result:
             print("获取概念列表失败")
@@ -153,11 +164,12 @@ def concept_strength_top10(days=10, top=10, print_result=True, exclude=None):
         code = row.get('index_code')
         name = row.get('name')
         try:
-            df = adata.stock.market.get_market_concept_ths(index_code=code)
-            df = _normalize_trade_dates(df)
+            df = shared(concept_history, code, history_start)
             if df.empty:
                 return []
-            df = df[df['trade_date'] >= start_date].sort_values('trade_date').tail(days)
+            if history_start != start_date:
+                df = df.loc[df["trade_date"] >= start_date]
+            df = df.tail(days)
             results = []
             for _, r in df.iterrows():
                 date = str(r['trade_date'])[:10]
@@ -177,7 +189,7 @@ def concept_strength_top10(days=10, top=10, print_result=True, exclude=None):
             return [('error', name, code, str(e))]
     
     completed = 0
-    with ThreadPoolExecutor(max_workers=15) as executor:
+    with ThreadPoolExecutor(max_workers=8) as executor:
         futures = {executor.submit(fetch_concept, row): row for row in rows}
         for future in as_completed(futures):
             completed += 1

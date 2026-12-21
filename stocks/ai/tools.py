@@ -13,6 +13,8 @@ import time
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from stocks import review_data
+from stocks.review_data import shared
 from stocks.ai import search as ai_search
 from stocks.util import env_int
 
@@ -25,6 +27,10 @@ def _jsonable(obj: Any) -> Any:
         return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(x) for x in obj]
     try:
         import numpy as np
 
@@ -39,10 +45,6 @@ def _jsonable(obj: Any) -> Any:
             return None
     except Exception:
         pass
-    if isinstance(obj, dict):
-        return {str(k): _jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_jsonable(x) for x in obj]
     if hasattr(obj, "isoformat"):
         try:
             return obj.isoformat()
@@ -134,97 +136,30 @@ def _quiet():
         yield
 
 
-def _tool_mood(args: dict) -> dict:
-    import stocks.mood as mood
+def _market_args(name: str, args: dict) -> dict:
+    """先校验并补齐行情参数，执行与缓存共用同一份默认值。"""
+    if name == "mood":
+        from stocks import mood
 
-    days = _int_arg(
-        args, "days", env_int("OMG_MOOD_DAYS", mood.DEFAULT_DAYS), 30
-    )
-    with _quiet():
-        data = mood.analyze(days=days)
-    if not data:
-        return _err("无可用情绪数据")
-    payload = []
-    for row in data:
-        item = dict(row)
-        item.pop("pools", None)
-        payload.append(item)
-    return _ok(payload)
+        return {"days": _int_arg(args, "days", env_int("OMG_MOOD_DAYS", mood.DEFAULT_DAYS), 30)}
+    if name == "style":
+        from stocks import style
 
+        return {"days": _int_arg(args, "days", env_int("OMG_STYLE_DAYS", style.DEFAULT_DAYS), 30)}
+    if name == "rot":
+        return {
+            "days": _int_arg(args, "days", 5, 30),
+            "top_concepts": _int_arg(args, "top_concepts", 10, 30),
+            "top_stocks": _int_arg(args, "top_stocks", 5, 10),
+        }
+    if name == "hot":
+        return {"days": _int_arg(args, "days", 10, 30), "top": _int_arg(args, "top", 10, 30)}
+    if name == "crowd":
+        return {"top": _int_arg(args, "top", 15, 50)}
+    if name == "strength":
+        from stocks import strength
 
-def _tool_style(args: dict) -> dict:
-    import stocks.style as style
-
-    days = _int_arg(
-        args, "days", env_int("OMG_STYLE_DAYS", style.DEFAULT_DAYS), 30
-    )
-    with _quiet():
-        result = style.analyze(days=days)
-    feat = dict(result.get("features") or {})
-    feat.pop("frame", None)
-    payload = {
-        "as_of": result.get("as_of"),
-        "state": result.get("state"),
-        "reasons": result.get("reasons"),
-        "trend": result.get("trend"),
-        "features": feat,
-    }
-    if not feat.get("ok"):
-        return _err("风格数据不足或拉取失败")
-    return _ok(payload)
-
-
-def _tool_rot(args: dict) -> dict:
-    import stocks.rot as rot
-
-    days = _int_arg(args, "days", 5, 30)
-    top_concepts = _int_arg(args, "top_concepts", 10, 30)
-    top_stocks = _int_arg(args, "top_stocks", 5, 10)
-    with _quiet():
-        data = rot.analyze(days=days, top_concepts=top_concepts, top_stocks=top_stocks)
-    if not data or not any(data.values()):
-        return _err("轮动分析失败或无数据")
-    return _ok(data)
-
-
-def _tool_crowd(args: dict) -> dict:
-    import stocks.crowd as crowd
-
-    top = _int_arg(args, "top", 15, 50)
-    with _quiet():
-        data = crowd.scan_concept_crowding(top=top)
-    if not data:
-        return _err("无可用拥挤度数据")
-    return _ok(data)
-
-
-def _tool_etf(args: dict) -> dict:
-    import stocks.etf as etf
-
-    with _quiet():
-        data = etf.scan_etf_states()
-    if not data:
-        return _err("无可用 ETF 状态数据")
-    return _ok(data)
-
-
-def _tool_hot(args: dict) -> dict:
-    import stocks.ana as ana
-
-    days = _int_arg(args, "days", 10, 30)
-    top = _int_arg(args, "top", 10, 30)
-    with _quiet():
-        data = ana.concept_strength_top10(days=days, top=top, print_result=False)
-    if not data:
-        return _err("热点强度计算失败或无数据")
-    return _ok(data)
-
-
-def _tool_strength(args: dict) -> dict:
-    import stocks.strength as strength
-
-    with _quiet():
-        data = strength.analyze(
+        return dict(
             top_concepts=_int_arg(
                 args, "top_concepts", strength.DEFAULT_TOP_CONCEPTS, strength.MAX_TOP_BOARDS
             ),
@@ -244,6 +179,94 @@ def _tool_strength(args: dict) -> dict:
                 strength.MAX_CANDIDATES_LIMIT,
             ),
         )
+    return args
+
+
+def _tool_mood(args: dict) -> dict:
+    import stocks.mood as mood
+
+    with _quiet():
+        data = mood.analyze(**args)
+    if not data:
+        return _err("无可用情绪数据")
+    payload = []
+    for row in data:
+        item = dict(row)
+        pools = item.pop("pools", None)
+        if pools and pools.get("errors"):
+            item["errors"] = pools["errors"]
+        payload.append(item)
+    return _ok(payload)
+
+
+def _tool_style(args: dict) -> dict:
+    import stocks.style as style
+
+    with _quiet():
+        result = style.analyze(**args)
+    feat = dict(result.get("features") or {})
+    feat.pop("frame", None)
+    payload = {
+        "as_of": result.get("as_of"),
+        "state": result.get("state"),
+        "reasons": result.get("reasons"),
+        "trend": result.get("trend"),
+        "features": feat,
+    }
+    if not feat.get("ok"):
+        return _err("风格数据不足或拉取失败")
+    return _ok(payload)
+
+
+def _tool_rot(args: dict) -> dict:
+    import stocks.rot as rot
+
+    with _quiet():
+        data = rot.analyze(**args)
+    if not data or not any(data.values()):
+        return _err("轮动分析失败或无数据")
+    return _ok(data)
+
+
+def _tool_crowd(args: dict) -> dict:
+    import stocks.crowd as crowd
+
+    with _quiet():
+        data = crowd.scan_concept_crowding(**args)
+    if not data:
+        return _err("无可用拥挤度数据")
+    return _ok(data)
+
+
+def _tool_etf(args: dict) -> dict:
+    import stocks.etf as etf
+
+    with _quiet():
+        data = etf.scan_etf_states()
+    if not data:
+        return _err("无可用 ETF 状态数据")
+    return _ok(data)
+
+
+def _tool_hot(args: dict) -> dict:
+    import stocks.ana as ana
+
+    days, top = args["days"], args["top"]
+    with _quiet():
+        limit = max(15, top) if review_data.active() else top
+        data = shared(ana.concept_strength_top10, days=days, top=limit, print_result=False)
+        if data and limit > top:
+            data = {day: rows[:top] for day, rows in data.items()}
+    if not data:
+        return _err("热点强度计算失败或无数据")
+    return _ok(data)
+
+
+def _tool_strength(args: dict) -> dict:
+    import stocks.strength as strength
+
+    with _quiet():
+        data = strength.analyze(**args)
     if not data:
         return _err("近期强势取证失败：板块与个股均无数据")
     return _ok(data)
@@ -276,7 +299,7 @@ def _tool_list(_args: dict) -> dict:
 
     def fetch_index(item):
         try:
-            row = market.get_index_current_price(item[0], item[1])
+            row = shared(market.get_index_current_price, *item)
             return (row, None) if row is not None else (None, f"{item[1]}: 无数据")
         except Exception as e:
             return None, f"{item[1]}: {e}"
@@ -285,7 +308,7 @@ def _tool_list(_args: dict) -> dict:
         with ThreadPoolExecutor(max_workers=3) as ex:
             index_results = list(ex.map(fetch_index, indexes))
         try:
-            watch_rows = watch_list.get_watch_list_current_price(print_result=False)
+            watch_rows = shared(watch_list.get_watch_list_current_price, print_result=False)
         except Exception as e:
             watch_rows = []
             errors.append(f"自选行情: {e}")
@@ -344,8 +367,12 @@ def _tool_watch_advice(args: dict) -> dict:
 
     # 默认跳过板面重拉：日复盘应已调 mood/style/rot/hot/crowd/etf，避免双重全量扫描
     skip_board = _bool_arg(args, "skip_board", default=True)
+    kwargs = {"skip_board": skip_board}
+    if review_data.active():
+        # 与 hot 共享同一榜单，也让同进程内再次复盘命中 15 名的短缓存。
+        kwargs["hot_data"] = call("hot", {"top": 15})["data"]
     with _quiet():
-        data = watch_advice.analyze(skip_board=skip_board)
+        data = watch_advice.analyze(**kwargs)
     if data is None:
         return _err("自选取证失败")
     # 空自选也返回 ok，由模型在「自选操作建议」写明缺口
@@ -450,9 +477,12 @@ _TOOL_CACHE_DAY: str | None = None
 _TOOL_CACHE_LOCK = threading.Lock()
 
 
-def _cache_key(name: str, args: dict | None) -> tuple[str, str]:
-    payload = json.dumps(args or {}, ensure_ascii=False, sort_keys=True, default=str)
-    return name, payload
+def _refresh_cache_day(day: str) -> None:
+    """仅在持有工具缓存锁时调用，读写两端都按交易时区换日。"""
+    global _TOOL_CACHE_DAY
+    if _TOOL_CACHE_DAY != day:
+        _TOOL_CACHE.clear()
+        _TOOL_CACHE_DAY = day
 
 
 def clear_tool_cache() -> None:
@@ -463,12 +493,14 @@ def clear_tool_cache() -> None:
         _TOOL_CACHE_DAY = None
 
 
-def _should_cache(result: dict) -> bool:
+def complete(result: dict) -> bool:
     """只缓存完整成功结果；带 errors 的降级快照不冻住，便于下轮重试。"""
     if not result.get("ok"):
         return False
     data = result.get("data")
     if isinstance(data, dict) and data.get("errors"):
+        return False
+    if isinstance(data, list) and any(isinstance(row, dict) and row.get("errors") for row in data):
         return False
     return True
 
@@ -479,51 +511,41 @@ def call(name: str, args: dict | None = None) -> dict:
     if handler is None:
         return _err(f"未知 tool: {name}")
 
+    try:
+        args = _market_args(name, args or {})
+    except Exception as exc:
+        return _err(str(exc))
+
     use_cache = name in _CACHEABLE_TOOLS
-    today: str | None = None
-    key: tuple[str, str] | None = None
     if use_cache:
         from stocks.util import recent_date
 
         today = recent_date(0)
-        key = _cache_key(name, args)
+        key = (name, json.dumps(args, ensure_ascii=False, sort_keys=True, default=str))
         lookup_time = time.monotonic()
         ttl_seconds = env_int(
             "OMG_TOOL_CACHE_TTL_SECONDS",
             _DEFAULT_CACHE_TTL_SECONDS,
         )
-        cache_hit = False
-        cached_payload = None
         with _TOOL_CACHE_LOCK:
-            global _TOOL_CACHE_DAY
-            if _TOOL_CACHE_DAY != today:
-                _TOOL_CACHE.clear()
-                _TOOL_CACHE_DAY = today
+            _refresh_cache_day(today)
             cached = _TOOL_CACHE.get(key)
             if cached is not None:
                 stored_at, payload = cached
                 if lookup_time - stored_at <= ttl_seconds:
-                    cache_hit = True
-                    cached_payload = copy.deepcopy(payload)
-                else:
-                    # 在同一临界区淘汰，避免并发请求刚写入的新值被误删。
-                    _TOOL_CACHE.pop(key, None)
-        if cache_hit:
-            return cached_payload
+                    review_data.count("工具缓存命中")
+                    return copy.deepcopy(payload)
+                _TOOL_CACHE.pop(key)
 
     try:
-        result = handler(args or {})
+        result = handler(args)
     except Exception as e:
         return _err(str(e))
 
-    if use_cache and key is not None and today is not None and _should_cache(result):
-        from stocks.util import recent_date
-
+    if use_cache and complete(result):
         with _TOOL_CACHE_LOCK:
             now = recent_date(0)
-            if _TOOL_CACHE_DAY != now:
-                _TOOL_CACHE.clear()
-                _TOOL_CACHE_DAY = now
+            _refresh_cache_day(now)
             # 慢 handler 跨日：丢弃写入，避免把旧日结果冻进新日桶
             if now == today:
                 _TOOL_CACHE[key] = (time.monotonic(), copy.deepcopy(result))
@@ -846,4 +868,4 @@ def schemas() -> list[dict]:
 
 
 def dumps(result: dict) -> str:
-    return json.dumps(result, ensure_ascii=False, default=str)
+    return json.dumps(result, ensure_ascii=False, default=str, separators=(",", ":"))

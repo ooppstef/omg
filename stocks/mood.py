@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import datetime
+import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from stocks.util import env_int, finite_float, force_direct_http
+from stocks import paths, review_data
+from stocks.util import env_int, finite_float, force_direct_http, recent_date
 
 STATE_ICE = "冰点"
 STATE_REPAIR = "修复"
@@ -284,10 +287,8 @@ def _import_ak():
 def _recent_calendar_dates(n: int) -> list[str]:
     """多取日历日，后续用有数据的交易日截取。"""
     today = datetime.datetime.now(_TZ).date()
-    return [
-        (today - timedelta(days=i)).strftime("%Y%m%d")
-        for i in range(n * 3 + 5)
-    ]
+    dates = (today - timedelta(days=i) for i in range(n * 3 + 5))
+    return [day.strftime("%Y%m%d") for day in dates if day.weekday() < 5]
 
 
 def fetch_pools_for_date(trade_date: str) -> dict[str, Any]:
@@ -306,13 +307,17 @@ def fetch_pools_for_date(trade_date: str) -> dict[str, Any]:
         "dt": ak.stock_zt_pool_dtgc_em,
         "prev": ak.stock_zt_pool_previous_em,
     }
-    with force_direct_http():
-        for key, fn in fetchers.items():
+
+    def fetch(fn):
+        with force_direct_http():
+            return _as_records(review_data.shared(fn, date=trade_date))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = {key: pool.submit(fetch, fn) for key, fn in fetchers.items()}
+        for key, task in pending.items():
             try:
-                df = fn(date=trade_date)
-                result[key] = _as_records(df)
+                result[key] = task.result()
             except Exception as exc:
-                result[key] = []
                 result["errors"].append(f"{key}:{type(exc).__name__}")
     return result
 
@@ -324,32 +329,37 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     error_days = 0
 
-    # 串行按日拉取，避免东财限流；最多扫 candidates
+    # 日复盘只落盘已结束且四池均请求成功的交易日。当天和缺失日下次重拉。
+    today = recent_date(0).replace("-", "")
+    cache = {}
+    cache_path = paths.data_file("mood_history.json") if review_data.active() else None
+    if cache_path and cache_path.is_file():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+
+    updated = {}
+    # 按日倒查，凑足样本即停。
     for d in candidates:
         if len(rows) >= n:
             break
-        pools = fetch_pools_for_date(d)
-        critical_errors = [
-            error
-            for error in pools.get("errors", [])
-            if error.split(":", 1)[0] in {"zt", "zb", "dt"}
-        ]
-        if critical_errors:
+        pools = cache.get(d) or fetch_pools_for_date(d)
+        errors = pools.get("errors", [])
+        if any(e.split(":", 1)[0] in {"zt", "zb", "dt"} for e in errors):
             error_days += 1
             continue
-        if pools.get("errors") and not (
-            pools["zt"] or pools["zb"] or pools["dt"] or pools["prev"]
-        ):
-            error_days += 1
-            continue
-        # 四池全空视为非交易日/无数据
         if not (pools["zt"] or pools["zb"] or pools["dt"] or pools["prev"]):
+            if errors:
+                error_days += 1
             continue
         metrics = compute_mood_metrics(
             pools["zt"], pools["zb"], pools["dt"], pools["prev"]
         )
         if not metrics.get("ok"):
             continue
+        if cache_path and d < today and not errors:
+            updated[d] = pools
         state, reasons = classify_mood(metrics)
         rows.append(
             {
@@ -363,6 +373,11 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
             }
         )
 
+    if cache_path and updated.keys() - cache.keys():
+        try:
+            cache_path.write_text(json.dumps(updated, ensure_ascii=False, default=str), encoding="utf-8")
+        except OSError:
+            pass
     rows.sort(key=lambda r: r["trade_date"])
     if error_days and len(rows) < n:
         print(f"警告: {error_days} 个交易日四池请求失败，仅得到 {len(rows)}/{n} 日")

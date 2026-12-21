@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from stocks.quote import clean_numeric, parse_date_series
+from stocks.review_data import shared
 from stocks.util import finite_float, recent_date
 
 MAX_WATCH = 30
@@ -236,7 +237,7 @@ def _fetch_tech_for_code(code: str, *, start: str) -> tuple[Optional[dict], Opti
     ordered: list[tuple[str, pd.DataFrame]] = []
 
     try:
-        ak_df = _fetch_kline_akshare(code, start=start)
+        ak_df = shared(_fetch_kline_akshare, code, start=start)
         if ak_df is None or ak_df.empty:
             errors.append("akshare:empty")
         else:
@@ -443,7 +444,7 @@ def analyze(
 
     if watch_rows is None:
         try:
-            watch_rows = watch_list.get_watch_list_current_price(print_result=False) or []
+            watch_rows = shared(watch_list.get_watch_list_current_price, print_result=False) or []
         except Exception as exc:
             watch_rows = []
             errors.append(f"watchlist:{type(exc).__name__}: {exc}")
@@ -457,7 +458,7 @@ def analyze(
 
         def fetch_index(item):
             try:
-                row = market_mod.get_index_current_price(item[0], item[1])
+                row = shared(market_mod.get_index_current_price, *item)
                 if row is None:
                     errors.append(f"index:{item[1]}:empty")
                 return row
@@ -487,12 +488,12 @@ def analyze(
     # —— 技术面 ——
     tech_map: dict[str, dict[str, Any]] = dict(tech_by_code or {})
     tech_errors: dict[str, str] = {}
-    missing_tech = [c for c in codes if c not in tech_map]
+    missing_tech = [c for c in dict.fromkeys(codes) if c not in tech_map]
     if missing_tech:
         start = recent_date(_KLINE_LOOKBACK_DAYS)
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(missing_tech)))) as pool:
+        with ThreadPoolExecutor(max_workers=min(8, len(missing_tech))) as pool:
             futs = {
-                pool.submit(_fetch_tech_for_code, code, start=start): code
+                pool.submit(shared, _fetch_tech_for_code, code, start=start): code
                 for code in missing_tech
             }
             for fut in as_completed(futs):
@@ -505,33 +506,31 @@ def analyze(
 
     # —— 标签（热点名单可与 board.hot 共用一次拉取）——
     do_board = (not skip_board) and bool(rows)
-    shared_hot = hot_data
     if industry_by_code is None:
         try:
             industry_by_code = tags.industry_by_code(needed) if needed else {}
         except Exception as exc:
             industry_by_code = {c: None for c in needed}
             errors.append(f"industry:{type(exc).__name__}")
-    need_hot = (concepts_by_code is None and bool(needed)) or (
-        do_board and shared_hot is None
-    )
-    if need_hot and shared_hot is None:
+    need_hot = do_board or (concepts_by_code is None and bool(needed))
+    if need_hot and hot_data is None:
         try:
             import stocks.ana as ana
 
-            shared_hot = ana.concept_strength_top10(
+            hot_data = shared(
+                ana.concept_strength_top10,
                 days=10, top=15, print_result=False
             )
         except Exception as exc:
-            shared_hot = None
+            hot_data = None
             errors.append(f"hot:{type(exc).__name__}")
     if concepts_by_code is None:
         try:
             hot_names = []
-            if isinstance(shared_hot, dict) and shared_hot:
-                latest = max(shared_hot.keys())
+            if isinstance(hot_data, dict) and hot_data:
+                latest = max(hot_data.keys())
                 hot_names = [
-                    str(name) for name, _score in (shared_hot.get(latest) or [])
+                    str(name) for name, _score in (hot_data.get(latest) or [])
                 ]
             if not hot_names and needed:
                 hot_names = tags.hot_concept_names()
@@ -541,7 +540,6 @@ def analyze(
         except Exception as exc:
             concepts_by_code = {c: [] for c in needed}
             errors.append(f"concepts:{type(exc).__name__}")
-    hot_data = shared_hot
 
     # —— 大盘 / 板走势 ——
     market_payload = dict(market or {})
@@ -607,7 +605,8 @@ def analyze(
             try:
                 import stocks.ana as ana
 
-                hot_data = ana.concept_strength_top10(
+                hot_data = shared(
+                    ana.concept_strength_top10,
                     days=10, top=15, print_result=False
                 )
             except Exception as exc:

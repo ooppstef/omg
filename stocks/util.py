@@ -101,7 +101,7 @@ def fmt_chg(chg) -> str:
 
 
 @contextlib.contextmanager
-def force_direct_http() -> Iterator[None]:
+def force_direct_http(*, fail_on_limit: bool = False) -> Iterator[None]:
     """在当前线程内临时强制 requests 直连。
 
     东财等站点经本地 Clash/系统代理时常出现 ProxyError。
@@ -131,16 +131,22 @@ def force_direct_http() -> Iterator[None]:
                     kwargs["proxies"] = {"http": "", "https": "", "all": ""}
                     if kwargs.get("timeout") is None:
                         kwargs["timeout"] = _DIRECT_HTTP_TIMEOUT_SECONDS
-                return original_request(self, method, url, **kwargs)
+                response = original_request(self, method, url, **kwargs)
+                if getattr(_DIRECT_HTTP_LOCAL, "fail_on_limit", False) and response.status_code == 429:
+                    response.raise_for_status()
+                return response
 
             requests.Session.request = _direct_request  # type: ignore[method-assign]
         _DIRECT_HTTP_USERS += 1
+        previous = getattr(_DIRECT_HTTP_LOCAL, "fail_on_limit", False)
+        _DIRECT_HTTP_LOCAL.fail_on_limit = previous or fail_on_limit
         _DIRECT_HTTP_LOCAL.depth = getattr(_DIRECT_HTTP_LOCAL, "depth", 0) + 1
 
     try:
         yield
     finally:
         with _DIRECT_HTTP_LOCK:
+            _DIRECT_HTTP_LOCAL.fail_on_limit = previous
             _DIRECT_HTTP_LOCAL.depth -= 1
             _DIRECT_HTTP_USERS -= 1
             if _DIRECT_HTTP_USERS == 0:

@@ -19,6 +19,7 @@ from typing import Callable, Optional
 import pandas as pd
 import requests
 
+from stocks.review_data import shared
 from stocks.util import env_int
 
 HOT_CONCEPT_TOP = 20
@@ -208,7 +209,7 @@ def _fetch_concept_catalog() -> pd.DataFrame:
     try:
         import adata
 
-        frame = adata.stock.info.all_concept_code_ths()
+        frame = shared(adata.stock.info.all_concept_code_ths)
     except Exception:
         return pd.DataFrame()
     if (
@@ -258,7 +259,7 @@ def _concept_constituents_frame(index_code: str) -> pd.DataFrame:
         try:
             import adata
 
-            df = adata.stock.info.concept_constituent_ths(index_code=key)
+            df = shared(adata.stock.info.concept_constituent_ths, index_code=key)
         except Exception:
             return pd.DataFrame()
         if df is None or df.empty or "stock_code" not in df.columns:
