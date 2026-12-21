@@ -132,6 +132,10 @@ def create_app() -> Flask:
         except (OSError, ValueError):
             return _ok({})
 
+    @app.get("/api/market")
+    def market():
+        return _ok(ths_quotes.market_summary())
+
     @app.get("/api/quotes")
     def quotes():
         group_id = request.args.get("group")
@@ -142,6 +146,10 @@ def create_app() -> Flask:
     @app.get("/api/intraday")
     def intraday():
         return _ok(ths_quotes.intraday(request.args.get("symbol", "")))
+
+    @app.get("/api/daily")
+    def daily():
+        return _ok(ths_quotes.daily(request.args.get("symbol", "")))
 
     @app.post("/api/groups")
     def add_group():
@@ -161,13 +169,14 @@ def create_app() -> Flask:
     def remove_symbols(group_id):
         return _groups_response(ths_sync.remove_symbols(group_id, _request_symbols()))
 
-    @app.patch("/api/groups/<group_id>/symbols")
-    def replace_symbol(group_id):
-        body = _json_body()
-        old, new = body.get("old"), body.get("new")
-        if not isinstance(old, str) or not isinstance(new, str):
+    @app.patch("/api/symbols/<symbol>/groups")
+    def update_symbol_groups(symbol):
+        changes = _json_body().get("changes")
+        if not isinstance(changes, dict) or not changes or not all(
+            isinstance(selected, bool) for selected in changes.values()
+        ):
             abort(400)
-        return _groups_response(ths_sync.replace_symbol(group_id, old, new))
+        return _groups_response(ths_sync.update_symbol_groups(symbol, changes))
 
     @app.post("/api/refresh")
     def refresh():

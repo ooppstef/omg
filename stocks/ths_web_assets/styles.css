@@ -4,6 +4,7 @@
   --ink:#edf0f6; --soft:#b6bdc9; --muted:#9099a9; --line:#2b3038;
   --hair:#24282e; --hover:#20252c; --selected:#202e46; --blue:#80abff;
   --primary:#416fec; --up:#ff686d; --down:#32c99c; --warning:#edb967;
+  --ma5:#ffc356; --ma10:#64b8ff; --ma20:#c29bff;
   --side:196px; --outer:18px; --num:"SF Pro Text","Helvetica Neue",Arial,sans-serif;
 }
 :root[data-theme="light"] {
@@ -11,6 +12,7 @@
   --page:#fff; --surface:#f7f8fa; --bar:#f4f6f9; --input:#f1f3f6;
   --ink:#182030; --soft:#414c5d; --muted:#647184; --line:#dce1e9;
   --hair:#eaeef3; --hover:#f4f7fc; --selected:#e6efff; --blue:#235bce;
+  --ma5:#ad6500; --ma10:#146ed4; --ma20:#8b41c6;
   --primary:#305fd8; --up:#cc3240; --down:#00865d; --warning:#986008;
 }
 * {box-sizing:border-box}
@@ -47,20 +49,27 @@ svg {display:block; flex:none}
 .icon:hover:enabled {color:var(--ink)}
 .primary {color:white; background:var(--primary); border-color:transparent}
 .primary:hover:enabled {background:#527ffb}
-.topbar,.brand,#indexes,.market-index,.top-actions,#connection-status,.sidebar-heading,
-.toolbar,.tools,.group-info,.search-box,.strip,#selection,dialog header,dialog footer,.panel-row {
+.topbar,.brand,#indexes,.market-index,#market-summary,#market-breadth,.top-actions,#connection-status,.sidebar-heading,
+.toolbar,.tools,.group-info,.search-box,.strip,#selection,dialog header,dialog footer {
   display:flex; align-items:center;
 }
 .topbar {
-  flex:none; height:54px; border-bottom:1px solid var(--line);
+  flex:none; height:62px; border-bottom:1px solid var(--line);
   padding:0 var(--outer); background:var(--surface);
 }
 .brand {gap:11px; width:calc(var(--side) - 2px); flex:none}
 h1 {font-size:19px; letter-spacing:.04em; font-weight:650}
-#indexes {gap:26px}
+.market-board {display:grid; gap:4px}
+#indexes {gap:26px; justify-content:space-between}
 .market-index {gap:8px; font-size:12px; color:var(--soft)}
 .market-index b,.market-index span {font-family:var(--num)}
 .market-index b {font-size:14px; font-weight:600}
+#market-summary {gap:14px; color:var(--soft); font-size:12px; white-space:nowrap}
+#market-breadth {flex:1; flex-direction:row-reverse; justify-content:flex-end; gap:14px}
+#market-breadth .breadth-label {font-size:inherit}
+#market-breadth .breadth-bar {flex:1; margin:0}
+#market-amount {color:var(--ink); font-weight:600; margin-left:3px}
+#market-time {font:11px var(--num); color:var(--muted)}
 .top-actions {margin-left:auto; gap:12px}
 #connection-status {gap:8px; font-size:12px; color:var(--soft); margin-right:4px}
 #connection-status::before {content:""; width:6px; height:6px; border-radius:50%; background:var(--warning)}
@@ -126,10 +135,10 @@ th[aria-sort=ascending] i::after,th[aria-sort=descending] i::before {opacity:.18
 th.range-col [data-icon] {margin-left:5px; vertical-align:-2px}
 .check-col {padding:0 9px 0 var(--outer); width:40px; text-align:center}
 .remove-col {padding:0 12px 0 6px; width:74px; text-align:center}
-.replace-symbol,.remove-symbol {color:var(--muted); padding:6px; display:inline-flex; border-radius:6px; vertical-align:middle}
+.edit-groups,.remove-symbol {color:var(--muted); padding:6px; display:inline-flex; border-radius:6px; vertical-align:middle}
 .remove-symbol:hover:enabled {color:var(--up); background:color-mix(in srgb,var(--up) 10%,transparent)}
-.replace-symbol:hover:enabled {color:var(--blue); background:var(--selected)}
-.replace-symbol:disabled,.remove-symbol:disabled {visibility:hidden}
+.edit-groups:hover:enabled {color:var(--blue); background:var(--selected)}
+.edit-groups:disabled,.remove-symbol:disabled {visibility:hidden}
 .identity,.code-col {text-align:left}
 .identity {width:17%}
 td.code-col {color:var(--muted); font-size:13px}
@@ -145,8 +154,34 @@ tr.selected td {background:color-mix(in srgb,var(--selected) 70%,var(--page))}
 .range-col {text-align:center; color:var(--muted)}
 .spark-link {display:block; width:112px; height:30px; margin:auto; cursor:zoom-in}
 .spark {width:100%; height:100%}
-#quote-chart {margin:0 0 14px; padding:9px 10px; border-radius:8px; background:var(--page); color:var(--muted); text-align:center; font-size:12px}
-#quote-chart .spark {height:auto}
+#quote-dialog {width:min(650px,calc(100vw - 24px))}
+#quote-dialog header {margin-bottom:12px}
+#quote-price {margin-right:auto; white-space:pre; font:600 16px var(--num)}
+.chart-tools,.chart-switch,.ma-legend,.candle-detail,.membership {display:flex; align-items:center}
+.chart-tools {justify-content:space-between; margin-bottom:10px; gap:6px; color:var(--muted); font-size:12px}
+.chart-switch {background:var(--page); border-radius:7px; padding:3px; gap:3px}
+.chart-switch button {padding:4px 18px; font-size:13px; color:var(--soft); border-radius:5px}
+.chart-switch button[aria-pressed=true] {color:var(--blue); background:var(--selected); font-weight:600; cursor:default}
+#quote-chart {height:clamp(300px,50vw,324px); margin:0 0 12px; padding:12px; border-radius:8px; background:var(--page); color:var(--muted); text-align:center; font-size:12px}
+.chart-view {height:100%; display:flex; flex-direction:column; justify-content:center}
+#quote-chart .spark {height:0; flex:1}
+.ma-legend,.candle-detail {font:12px/1.5 var(--num); gap:18px; white-space:pre}
+.ma-legend {font-weight:550; margin-bottom:14px}
+.ma5 {color:var(--ma5)}
+.ma10 {color:var(--ma10)}
+.ma20 {color:var(--ma20)}
+.daily-area {flex:1; min-height:0; display:grid; grid-template-columns:1fr auto; grid-template-rows:minmax(0,1fr) auto; column-gap:8px}
+.daily-plot {position:relative; cursor:crosshair; touch-action:pan-y}
+.daily-plot svg {width:100%; height:100%}
+.daily-plot polyline {fill:none; stroke:currentColor; stroke-width:1.5; stroke-linejoin:round; vector-effect:non-scaling-stroke}
+.grid-line {stroke:var(--line); stroke-dasharray:3 3}
+.candle path {stroke:currentColor; vector-effect:non-scaling-stroke}
+.candle rect {fill:currentColor}
+.candle.up rect {fill:var(--page); stroke:currentColor; vector-effect:non-scaling-stroke}
+.chart-cursor {position:absolute; top:0; bottom:0; border-left:1px dashed var(--soft); opacity:.5; pointer-events:none}
+.price-scale {display:flex; flex-direction:column; justify-content:space-between; margin:-6px 0; text-align:right; font:11px/12px var(--num)}
+.candle-detail {margin-top:10px; border-top:1px solid var(--line); padding-top:9px; justify-content:space-between; color:var(--soft); gap:4px}
+.candle-detail time {color:var(--ink)}
 .time-axis {display:flex; justify-content:space-between; margin-top:6px; font:11px var(--num)}
 #detail-remove {margin-right:auto}
 #empty-state {text-align:center; padding:14vh 18px 36px; color:var(--muted)}
@@ -175,12 +210,19 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
 #add-dialog {width:min(490px,calc(100vw - 26px))}
 #candidates {max-height:min(340px,40dvh); overflow:auto; margin:8px -7px 0}
 .candidate,.panel-row {display:flex; width:100%; gap:10px; align-items:center; border-radius:6px; text-align:left; padding:11px 8px; font-size:13px}
-.candidate span:nth-child(2),.panel-row span:last-child {margin-left:auto; color:var(--muted)}
+.candidate span:nth-child(2) {margin-left:auto; color:var(--muted)}
 .candidate.picked {color:var(--blue); background:var(--selected)}
 #basket {display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:12px; max-height:120px; overflow:auto}
 #basket button {display:inline-flex; gap:5px; align-items:center; padding:5px 8px; color:var(--blue); background:var(--selected); border-radius:5px; font-size:12px}
-#quote-detail {padding:5px 12px; margin-bottom:16px; background:var(--page); border-radius:8px}
-.panel-row {padding:9px 0; justify-content:space-between}
+#membership-list {max-height:48dvh; overflow:auto; scrollbar-width:thin; display:grid; gap:3px}
+.membership {gap:11px; padding:10px 12px; min-width:0; border-radius:6px; cursor:pointer}
+.membership:hover {background:var(--hover)}
+.membership:has(:checked) {background:var(--selected); color:var(--blue)}
+.membership:has(:disabled) {color:var(--muted); cursor:default}
+.membership small,#membership-summary {margin-left:auto; color:var(--muted); font-size:12px; white-space:nowrap}
+#membership-summary {margin:0 auto 0 0; white-space:normal}
+#quote-detail {display:grid; grid-template-columns:1fr 1fr; column-gap:28px; padding:0 4px}
+.panel-row {padding:6px 0; justify-content:space-between}
 .panel-row span:first-child {color:var(--muted)}
 .panel-row b {font-weight:550; overflow-wrap:anywhere}
 @media(max-width:1140px) {
@@ -198,6 +240,8 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
 }
 @media(max-width:1040px) {
   .market-index:nth-child(3),.change-col {display:none}
+  #market-breadth .breadth-bar {display:none}
+  #market-summary {gap:10px}
   #more-toggle span:last-child {display:none}
   #more-toggle {width:34px; padding:0}
   .spark-link {width:96px}
@@ -208,7 +252,10 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
 }
 @media(max-width:900px) {
   :root {--side:167px; --outer:14px}
-  .market-index:nth-child(2),.code-col {display:none}
+  .brand {margin-right:16px}
+  .code-col {display:none}
+  #market-summary {font-size:11px; gap:7px}
+  .market-index {gap:5px}
   .name-link small {display:block; font:11px/1.35 var(--num); color:var(--muted); margin-top:2px}
   td {height:50px}
   .identity {width:24%}
@@ -233,11 +280,14 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
   .brand {margin:0}
   .brand svg {width:25px}
   h1 {font-size:16px}
-  .topbar {min-height:86px; height:auto; padding-top:5px; flex-wrap:wrap; align-content:space-around}
+  .topbar {min-height:104px; height:auto; padding-block:5px; flex-wrap:wrap; align-content:space-around}
   .top-actions {gap:6px}
   .soft {width:32px; border:0; padding:0}
   .soft span:last-child,#group-kind,kbd {display:none}
-  #indexes {order:3; width:100%; justify-content:space-between; gap:5px; min-height:30px}
+  .market-board {order:3; width:100%}
+  #indexes {gap:5px}
+  #market-breadth {flex:none}
+  #market-summary {justify-content:space-between; font-size:12px}
   .market-index:nth-child(n) {display:flex; gap:6px}
   .market-index b {font-size:12px}
   .toolbar {flex-direction:column; align-items:stretch; padding-block:10px; gap:8px}
@@ -255,6 +305,9 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
   .spark-link {width:clamp(62px,18vw,96px)}
   #indexes .market-index {gap:3px; font-size:11px}
   .market-index b {display:none}
+  #market-summary {font-size:11px; gap:4px}
+  #market-breadth .breadth-label {gap:6px}
+  #market-time span {display:none}
   #connection-status {font-size:11px; margin-right:0; gap:5px}
   .check-col {width:30px; padding:0 4px 0 10px}
   .identity {width:auto}
@@ -263,11 +316,29 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
   th button {gap:3px}
   .tools .primary {padding:0 9px}
   dialog {padding:16px}
+  #quote-dialog {padding:12px}
+  #quote-title {font-size:15px}
+  #quote-dialog header {gap:6px}
+  #quote-price {font-size:13px}
+  #quote-chart {padding:10px 7px}
+  .chart-tools,.ma-legend,.candle-detail {font-size:11px}
+  .ma-legend {gap:4px; justify-content:space-between}
+  .chart-switch button {padding:5px 12px}
+  .daily-area {column-gap:5px}
+  .price-scale {font-size:10px}
+  .candle-detail {flex-wrap:wrap}
+  .candle-detail time {width:100%; text-align:left}
+  #quote-detail {grid-template-columns:1fr}
+  #quote-dialog footer {gap:5px; margin-top:12px}
+  #quote-dialog footer .button {padding-inline:8px}
+  .panel-row {padding:4px 0}
+  .membership {min-height:44px}
 }
 @media(max-width:365px) {
   .range-col,#breadth {display:none}
   #indexes .market-index {flex-direction:column; gap:0}
-  .topbar {min-height:96px}
+  .topbar {min-height:112px}
+  .market-scope span {display:none}
   .name-link {max-width:30vw}
   #status-text {max-width:103px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 }

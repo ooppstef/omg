@@ -15,7 +15,15 @@
         <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#4977f5"/><path d="M8 15v10m8-16v14m8-18v12" stroke="white" stroke-width="1.6"/><path d="M8 17v5m8-10v8m8-12v6" stroke="white" stroke-width="4.4"/></svg>
         <h1>自选股</h1>
       </div>
-      <div id="indexes" aria-label="市场指数"></div>
+      <div class="market-board">
+        <div id="indexes" aria-label="市场指数"></div>
+        <div id="market-summary" aria-label="沪深京 A 股市场概况">
+          <span class="market-scope">沪深京<span> A 股</span></span>
+          <div id="market-breadth"></div>
+          <span>成交额 <b id="market-amount">—</b></span>
+          <time id="market-time"></time>
+        </div>
+      </div>
       <div class="top-actions">
         <div id="connection-status" role="status"><span id="status-text">正在载入</span></div>
         <button type="button" class="button soft" id="refresh-button" title="从同花顺重新拉取分组" aria-label="从同花顺重新拉取分组"><span data-icon="sync"></span><span>同步自选</span></button>
@@ -118,13 +126,37 @@
         <footer><button type="button" class="button" data-close>取消</button><button class="button primary" id="save-transfer" type="submit">确认</button></footer>
       </form>
     </dialog>
-    <dialog id="quote-dialog">
-      <header><h2 id="quote-title"></h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
+    <dialog id="membership-dialog" aria-labelledby="membership-title">
+      <form id="membership-form">
+        <header><h2 id="membership-title">修改分组</h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
+        <strong id="membership-stock"></strong>
+        <p class="hint">可同时加入多个分组，取消勾选即从该组移除。</p>
+        <div id="membership-list"></div>
+        <footer>
+          <span id="membership-summary" role="status"></span>
+          <button type="button" class="button" data-close>取消</button>
+          <button class="button primary" id="save-membership" type="submit" disabled>保存分组</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog id="quote-dialog" aria-labelledby="quote-title">
+      <header>
+        <h2 id="quote-title"></h2>
+        <strong id="quote-price"></strong>
+        <button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button>
+      </header>
+      <div class="chart-tools">
+        <div class="chart-switch" role="group" aria-label="走势周期">
+          <button type="button" id="show-intraday" aria-controls="quote-chart">分时</button>
+          <button type="button" id="show-daily" aria-controls="quote-chart">日 K</button>
+        </div>
+        <span id="chart-source"></span>
+      </div>
       <div id="quote-chart"></div>
       <div id="quote-detail"></div>
       <footer>
-        <button type="button" class="button danger" id="detail-remove">移除</button>
-        <button type="button" class="button" id="detail-replace">替换股票</button>
+        <button type="button" class="button danger" id="detail-remove">从本组移除</button>
+        <button type="button" class="button" id="detail-groups">修改分组</button>
         <button type="button" class="button" data-close>关闭</button>
       </footer>
     </dialog>

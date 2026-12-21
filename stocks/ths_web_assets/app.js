@@ -17,7 +17,7 @@
     search:"M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM15.5 15.5 21 21",
     refresh:"M20 10a8 8 0 1 0-1 6M20 4v6h-6",
     sync:"M3 7h17l-4-4M21 17H4l4 4",
-    edit:"M4 16 16 4a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4",
+    groups:"M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM8 13l3 3 5-5",
     more:"M4 12h.7M11.7 12h.7M19.3 12h.7",
     info:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.2",
     trash:"M3 6h18M6 6l1 15h10l1-15M10 6V3h4v3M10 10v7m4-7v7",
@@ -37,7 +37,7 @@
   const state = {
     groups: [], status: {}, busy: false, syncing: false, catalog: {}, quotes: {},
     id: window.localStorage.getItem("omg-ths-group"), selected: new Set(), basket: new Set(),
-    sort: "", direction: 0, replacing: null,
+    sort: "", direction: 0,
   };
   const group = () => state.groups.find(item => item.id === state.id);
   const cloudReady = () => !state.syncing && state.status.configured && !state.status.cache_stale;
@@ -147,9 +147,9 @@
     $("#batch-move").disabled = !writable;
     $("#batch-remove").disabled = !writable;
     $("#select-all").disabled = state.busy;
-    for (const selector of [".remove-symbol", ".replace-symbol"]) {
-      $("#stock-rows").querySelectorAll(selector).forEach(b => b.disabled = !writable);
-    }
+    const canGroup = state.groups.some(canEdit);
+    $("#stock-rows").querySelectorAll(".remove-symbol").forEach(b => b.disabled = !writable);
+    $("#stock-rows").querySelectorAll(".edit-groups").forEach(b => b.disabled = !canGroup);
     all("tbody input").forEach(b => b.disabled = state.busy);
   }
 
@@ -170,7 +170,6 @@
     $("#stock-search").value = "";
     $("#stock-symbols").value = "";
     state.selected.clear();
-    state.replacing = null;
     state.basket.clear();
     $(".table-wrap").scrollTop = 0;
     renderGroups();
@@ -197,9 +196,35 @@
     }
   }
 
+  let marketRequestedAt = 0;
+  async function loadMarket(force) {
+    const now = Date.now();
+    if (!force && now - marketRequestedAt < 60000) return;
+    marketRequestedAt = now;
+    const data = await api("/api/market").catch(() => null);
+    const summary = $("#market-summary");
+    const breadth = $("#market-breadth");
+    const time = $("#market-time");
+    if (!data) {
+      summary.title = "全市场行情暂缺";
+      breadth.replaceChildren(el("span", "", "涨 —　平 —　跌 —"));
+      $("#market-amount").textContent = "—";
+      time.textContent = "";
+      return;
+    }
+    drawBreadth(breadth, data);
+    const amountInYi = data.amount / 1e8;
+    $("#market-amount").textContent = amountInYi >= 10000
+      ? fmt(amountInYi / 10000) + " 万亿" : fmt(amountInYi, 0) + " 亿";
+    const [day, clock] = when(data.as_of).split(" ");
+    time.replaceChildren(day, el("span", "", " " + clock));
+    summary.title = "东方财富 · 沪深京 A 股成交额 " + fmt(amountInYi) + " 亿元，行情可能延迟";
+  }
+
   let requestNo = 0;
-  async function loadQuotes() {
+  async function loadQuotes(force = false) {
     const request = ++requestNo;
+    loadMarket(force);
     $("#reload-quotes").setAttribute("aria-busy", "true");
     $("#quote-time").textContent = "正在更新行情…";
     const symbols = [...indexes, ...(group()?.symbols || [])];
@@ -250,12 +275,17 @@
   function renderBreadth(list) {
     const values = list.map(s => state.quotes[s]?.pct).filter(Number.isFinite);
     const box = $("#breadth");
-    box.replaceChildren();
-    if (!values.length) return;
+    if (!values.length) return box.replaceChildren();
+    const counts = {up: 0, flat: 0, down: 0};
+    for (const value of values) counts[tone(value) || "flat"]++;
+    drawBreadth(box, counts);
+    box.title = "本组有涨跌幅数据的 " + countLabel(values.length);
+  }
+
+  function drawBreadth(box, {up, flat, down}) {
     const bar = el("div", "breadth-bar");
     const labels = el("div", "breadth-label");
-    for (const [direction, text, cls] of [[1, "涨", "up"], [0, "平", "missing"], [-1, "跌", "down"]]) {
-      const n = values.filter(x => Math.sign(x) === direction).length;
+    for (const [n, text, cls] of [[up, "涨", "up"], [flat, "平", "missing"], [down, "跌", "down"]]) {
       labels.append(el("span", cls, text + " " + n));
       if (n) {
         const portion = el("i", cls);
@@ -263,8 +293,7 @@
         bar.append(portion);
       }
     }
-    box.append(bar, labels);
-    box.title = "本组有涨跌幅数据的 " + countLabel(values.length);
+    box.replaceChildren(bar, labels);
   }
 
   const intraday = new Map();
@@ -286,7 +315,7 @@
       target.textContent = large ? "暂无当日分时" : "—";
       return;
     }
-    const w = large ? 370 : 112, h = large ? 120 : 30;
+    const w = large ? target.clientWidth : 112, h = large ? target.clientHeight - 18 : 30;
     const previous = q.previous_close > 0 ? q.previous_close : null;
     const prices = series.points.map(([, price]) => price);
     if (previous != null) prices.push(previous);
@@ -298,7 +327,7 @@
     const area = x(series.points[0][0]) + "," + h + " " + line + " " + x(last) + "," + h;
     const baseline = previous == null ? "" :
       '<path d="M0 ' + y(previous) + 'H' + w + '" stroke="var(--muted)" stroke-dasharray="3 3" opacity=".6"/>';
-    target.innerHTML = '<svg class="spark ' + tone(q.pct) + '" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true">' +
+    target.innerHTML = '<svg class="spark ' + tone(q.pct) + '" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" aria-hidden="true">' +
       baseline + '<polygon points="' + area + '" fill="currentColor" opacity=".09"/>' +
       '<polyline points="' + line + '" fill="none" stroke="currentColor" stroke-width="' + (large ? 1.6 : 1.15) +
       '" stroke-linejoin="round"/><circle cx="' + x(last) + '" cy="' + y(price) + '" r="' + (large ? 2.6 : 1.7) + '" fill="currentColor"/></svg>';
@@ -307,6 +336,85 @@
       axis.append(el("span", "", "09:30"), el("span", "", "11:30 / 13:00"), el("span", "", "15:00"));
       target.append(axis);
     }
+  }
+
+  async function plotDaily(target, symbol) {
+    target.textContent = "加载日 K…";
+    const data = await api("/api/daily?symbol=" + encodeURIComponent(symbol)).catch(() => null);
+    if (!target.isConnected) return;
+    if (!data?.bars.length) {
+      target.textContent = "暂无日 K 数据";
+      return;
+    }
+    const bars = data.bars;
+    $("#chart-source").textContent = data.source + " · " + bars.length + " 个交易日";
+    const periods = [5, 10, 20];
+    const price = v => fmt(v, digits(symbol));
+    const prices = bars.flatMap(b => [b.low, b.high, b.ma5, b.ma10, b.ma20]).filter(Number.isFinite);
+    const low = Math.min(...prices), high = Math.max(...prices);
+    const padding = (high - low) * .06 || high * .01;
+    const top = high + padding, span = high - low + 2 * padding;
+    const w = 600, h = 212, step = w / bars.length;
+    const width = Math.min(step * .68, 12);
+    const x = i => (i + .5) * step;
+    const y = v => (top - v) / span * h;
+    const plot = el("div", "daily-plot");
+    const scale = el("div", "price-scale");
+    let svg = "";
+    for (let i = 0; i <= 4; i++) {
+      svg += '<path class="grid-line" d="M0 ' + h * i / 4 + 'H' + w + '"/>';
+      scale.append(el("span", "", price(top - span * i / 4)));
+    }
+    bars.forEach((b, i) => {
+      const cls = tone(b.close - b.open) || "missing";
+      const body = Math.min(y(b.open), y(b.close));
+      const height = Math.max(1, Math.abs(y(b.open) - y(b.close)));
+      svg += '<g class="candle ' + cls + '"><path d="M' + x(i) + ' ' + y(b.high) + 'V' + y(b.low) + '"/>' +
+        '<rect x="' + (x(i) - width / 2) + '" y="' + body + '" width="' + width + '" height="' + height + '"/></g>';
+    });
+    for (const n of periods) {
+      const points = bars.map((b, i) => b["ma" + n] == null ? "" : x(i) + "," + y(b["ma" + n])).filter(Boolean);
+      if (points.length) svg += '<polyline class="ma' + n + '" points="' + points.join(" ") + '"/>';
+    }
+    plot.innerHTML = '<svg viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none" aria-hidden="true">' + svg + '</svg>';
+    const cursor = el("i", "chart-cursor");
+    plot.append(cursor);
+    plot.tabIndex = 0;
+    plot.setAttribute("aria-label", "日 K 线，左右方向键查看各交易日");
+    const axis = el("div", "time-axis");
+    for (const i of new Set([0, Math.floor(bars.length / 2), bars.length - 1])) {
+      axis.append(el("span", "", bars[i].date.slice(5).replace("-", "/")));
+    }
+    const legend = el("div", "ma-legend");
+    const detail = el("div", "candle-detail");
+    const area = el("div", "daily-area");
+    area.append(plot, scale, axis);
+    target.replaceChildren(legend, area, detail);
+    let index;
+    function inspect(i) {
+      i = Math.max(0, Math.min(bars.length - 1, i));
+      if (index === i) return;
+      index = i;
+      const bar = bars[i];
+      cursor.style.left = x(i) / w * 100 + "%";
+      legend.replaceChildren(...periods.map(n => el("span", "ma" + n, "MA" + n + "  " + price(bar["ma" + n]))));
+      detail.replaceChildren(el("time", "", bar.date), el("span", "", "开 " + price(bar.open)),
+        el("span", "", "高 " + price(bar.high)), el("span", "", "低 " + price(bar.low)),
+        el("span", tone(bar.close - bar.open), "收 " + price(bar.close)));
+    }
+    const latest = () => inspect(bars.length - 1);
+    const point = event => {
+      const bounds = plot.getBoundingClientRect();
+      inspect(Math.floor((event.clientX - bounds.left) / bounds.width * bars.length));
+    };
+    plot.onpointerdown = plot.onpointermove = point;
+    plot.onpointerleave = event => { if (event.pointerType === "mouse") latest(); };
+    plot.onkeydown = event => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      inspect(index + (event.key === "ArrowLeft" ? -1 : 1));
+    };
+    latest();
   }
 
   const visibleCharts = new IntersectionObserver(entries => {
@@ -340,7 +448,7 @@
     $("#select-all").indeterminate = n > 0 && n < visible;
   }
 
-  function rowFor(symbol) {
+  function rowFor(symbol, canChangeGroups, canRemove) {
     const q = state.quotes[symbol] || {};
     const cls = tone(q.pct), precision = digits(symbol);
     const chosen = state.selected.has(symbol);
@@ -368,17 +476,17 @@
     const codeCell = el("td", "code-col");
     codeCell.append(el("span", "exchange", exchange(symbol)), el("span", "", code(symbol)));
     const actionCell = el("td", "remove-col");
-    const replace = draw(el("button", "replace-symbol"), "edit", 14);
-    replace.title = "替换 " + label(symbol);
-    replace.setAttribute("aria-label", replace.title);
-    replace.disabled = !canEdit(group());
-    replace.addEventListener("click", () => showAdd(symbol));
+    const edit = draw(el("button", "edit-groups"), "groups", 15);
+    edit.title = "修改分组 · " + label(symbol);
+    edit.setAttribute("aria-label", edit.title);
+    edit.disabled = !canChangeGroups;
+    edit.addEventListener("click", () => editGroups(symbol));
     const remove = draw(el("button", "remove-symbol"), "remove", 15);
     remove.title = "移除 " + label(symbol);
     remove.setAttribute("aria-label", remove.title);
-    remove.disabled = !canEdit(group());
+    remove.disabled = !canRemove;
     remove.addEventListener("click", () => removeSymbols([symbol]));
-    actionCell.append(replace, remove);
+    actionCell.append(edit, remove);
     row.append(checkCell, identity, codeCell, el("td", "price " + cls, fmt(q.price, precision)),
       el("td", "percent " + cls, pct(q.pct)), el("td", "change-col " + cls, signed(q.change, precision)),
       chartCell(symbol, q), el("td", "amount-col muted-value", amount(q.amount)),
@@ -399,7 +507,9 @@
       else b.parentElement.removeAttribute("aria-sort");
     }
     visibleCharts.disconnect();
-    $("#stock-rows").replaceChildren(...visible.map(rowFor));
+    const canChangeGroups = state.groups.some(canEdit);
+    const canRemove = canEdit(g);
+    $("#stock-rows").replaceChildren(...visible.map(symbol => rowFor(symbol, canChangeGroups, canRemove)));
     selection();
     $("#empty-state").hidden = visible.length > 0;
     if (!visible.length) {
@@ -409,9 +519,9 @@
     }
   }
 
-  function detailRow(name, value, cls) {
+  function detailRow(name, value) {
     const line = el("div", "panel-row");
-    line.append(el("span", "", name), el("b", cls, value));
+    line.append(el("span", "", name), el("b", "", value));
     return line;
   }
 
@@ -419,20 +529,31 @@
     const q = state.quotes[symbol] || {};
     const price = v => fmt(v, digits(symbol));
     $("#quote-title").textContent = label(symbol) + " · " + displayCode(symbol);
-    const chart = el("div");
-    $("#quote-chart").replaceChildren(chart);
-    plot(chart, symbol, true);
-    $("#detail-replace").hidden = $("#detail-remove").hidden = !canEdit(group());
-    $("#detail-replace").onclick = () => {
+    $("#quote-price").className = tone(q.pct);
+    $("#quote-price").textContent = price(q.price) + "  " + pct(q.pct);
+    function showChart(daily) {
+      $("#show-intraday").setAttribute("aria-pressed", String(!daily));
+      $("#show-daily").setAttribute("aria-pressed", String(daily));
+      $("#chart-source").textContent = daily ? "" : "新浪 · 分时";
+      const chart = el("div", "chart-view");
+      $("#quote-chart").replaceChildren(chart);
+      if (daily) plotDaily(chart, symbol);
+      else plot(chart, symbol, true);
+    }
+    $("#show-intraday").onclick = () => showChart(false);
+    $("#show-daily").onclick = () => showChart(true);
+    showChart(false);
+    $("#detail-remove").hidden = !canEdit(group());
+    $("#detail-groups").hidden = !state.groups.some(canEdit);
+    $("#detail-groups").onclick = () => {
       $("#quote-dialog").close();
-      showAdd(symbol);
+      editGroups(symbol);
     };
     $("#detail-remove").onclick = () => {
       $("#quote-dialog").close();
       removeSymbols([symbol]);
     };
     $("#quote-detail").replaceChildren(
-      detailRow("最新价", price(q.price) + "　" + pct(q.pct), tone(q.pct)),
       detailRow("昨收 / 今开", price(q.previous_close) + " / " + price(q.open)),
       detailRow("最高 / 最低", price(q.high) + " / " + price(q.low)),
       detailRow("成交额", amount(q.amount)), detailRow("换手率", q.turnover == null ? "—" : fmt(q.turnover) + "%"),
@@ -454,10 +575,7 @@
 
   function toggleBasket(symbol) {
     if (state.basket.has(symbol)) state.basket.delete(symbol);
-    else {
-      if (state.replacing) state.basket.clear();
-      state.basket.add(symbol);
-    }
+    else state.basket.add(symbol);
     $("#stock-symbols").value = "";
     candidates();
     $("#stock-symbols").focus();
@@ -473,9 +591,7 @@
     box.replaceChildren();
     basket.replaceChildren();
     const help = $("#add-help");
-    help.textContent = state.replacing
-      ? "将同步到同花顺，确认新股票添加成功后再移除原股票"
-      : "支持粘贴多只代码，用空格或逗号分隔";
+    help.textContent = "支持粘贴多只代码，用空格或逗号分隔";
     let symbols = [];
     if (queries.length > 1) {
       const resolved = queries.map(resolve);
@@ -506,16 +622,13 @@
       chip.addEventListener("click", () => toggleBasket(s));
       basket.append(chip);
     }
-    $("#confirm-add").textContent = state.replacing ? "确认替换" : state.basket.size ? "添加已选 " + countLabel(state.basket.size) : "确认添加";
+    $("#confirm-add").textContent = state.basket.size ? "添加已选 " + countLabel(state.basket.size) : "确认添加";
   }
 
   let etfsLoaded = false;
-  function showAdd(old = null) {
+  function showAdd() {
     if (!canEdit(group())) return;
-    state.replacing = old;
-    $("#add-title").textContent = old
-      ? "替换「" + group().name + "」中的 " + label(old) + " " + code(old)
-      : "添加到同花顺「" + group().name + "」";
+    $("#add-title").textContent = "添加到同花顺「" + group().name + "」";
     $("#stock-symbols").value = "";
     state.basket.clear();
     candidates();
@@ -539,28 +652,54 @@
       $("#add-help").textContent = "请选择搜索结果，或输入带市场后缀的代码";
       return;
     }
-    const old = state.replacing;
-    if (old) {
-      const next = symbols[0];
-      if (symbols.length !== 1 || g.symbols.includes(next)) {
-        $("#add-help").textContent = "请选择一只尚未加入本组的股票";
-        return;
-      }
-      const describe = s => label(s) + " " + displayCode(s);
-      const target = "同花顺「" + g.name + "」";
-      if (!window.confirm("将" + target + "中的 " + describe(old) + " 替换为 " + describe(next) + "？")) return;
-    }
     $("#add-dialog").close();
     return mutate(async () => {
-      if (old) {
-        apply(await api(groupPath(g, "/symbols"), "PATCH", {old, new: symbols[0]}));
-        toast("已将 " + displayCode(old) + " 替换为 " + displayCode(symbols[0]));
-        return;
-      }
       const data = await api(groupPath(g, "/symbols"), "POST", {symbols});
       apply(data);
       toast(data.added_count ? "已添加 " + data.added_count + " 只股票并保存到同花顺" : "未确认到新增股票");
     });
+  }
+
+  function editGroups(symbol) {
+    if (!state.groups.some(canEdit)) return;
+    const changes = new Map();
+    const save = $("#save-membership");
+    const summary = $("#membership-summary");
+    $("#membership-stock").textContent = label(symbol) + " · " + displayCode(symbol);
+    summary.textContent = "";
+    save.disabled = true;
+    const list = $("#membership-list");
+    list.replaceChildren();
+    for (const g of state.groups) {
+      const row = el("label", "membership");
+      const check = el("input", "group-check");
+      check.type = "checkbox";
+      const selected = g.symbols.includes(symbol);
+      check.checked = selected;
+      check.disabled = !canEdit(g);
+      check.addEventListener("change", () => {
+        if (check.checked === selected) changes.delete(g.id);
+        else changes.set(g.id, check.checked);
+        save.disabled = !changes.size;
+        const added = [...changes.values()].filter(Boolean).length;
+        const removed = changes.size - added;
+        summary.textContent = [added && "加入 " + added + " 组", removed && "移出 " + removed + " 组"].filter(Boolean).join(" · ");
+      });
+      row.append(check, el("span", "truncate", g.name));
+      if (g.readonly || g.id === state.id) row.append(el("small", "", g.readonly ? "只读" : "当前分组"));
+      list.append(row);
+    }
+    $("#membership-form").onsubmit = event => {
+      event.preventDefault();
+      if (!changes.size || !state.groups.some(canEdit)) return;
+      $("#membership-dialog").close();
+      return mutate(async () => {
+        const path = "/api/symbols/" + encodeURIComponent(symbol) + "/groups";
+        apply(await api(path, "PATCH", {changes: Object.fromEntries(changes)}));
+        toast("已在同花顺更新 " + label(symbol) + " 的分组");
+      });
+    };
+    $("#membership-dialog").showModal();
   }
 
   function removeSymbols(symbols) {
@@ -711,7 +850,7 @@
       window.localStorage.setItem("omg-ths-theme", theme);
     });
     on("#refresh-button", "click", () => refresh());
-    on("#reload-quotes", "click", () => { intraday.clear(); loadQuotes(); });
+    on("#reload-quotes", "click", () => { intraday.clear(); loadQuotes(true); });
     on("#new-group", "click", () => newGroup(false));
     on("#group-form", "submit", saveGroup);
     on("#copy-group", "click", () => newGroup(true));
@@ -719,7 +858,7 @@
     on("#more-toggle", "click", () => $("#group-actions").hidden = !$("#group-actions").hidden);
     on("#show-groups", "click", () => drawer(true));
     on("#scrim", "click", () => drawer(false));
-    on("#show-add", "click", () => showAdd());
+    on("#show-add", "click", showAdd);
     on("#stock-symbols", "input", candidates);
     on("#stock-form", "submit", addSymbols);
     on("#stock-search", "input", () => {

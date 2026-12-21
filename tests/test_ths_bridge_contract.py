@@ -72,6 +72,20 @@ class TestTHSBridgeContract(unittest.TestCase):
                 actual = next(item for item in result["response"]["data"]["groups"] if item["id"] == group)
                 self.assertEqual(actual["symbols"], ["000001.ZS", "600519.SH", "300750.CYB"])
 
+    def test_one_symbol_can_belong_to_self_and_custom_groups(self):
+        for targets in (("__selfstock__", "0_1"), ("0_1", "__selfstock__")):
+            with self.subTest(targets=targets):
+                result = self.push([
+                    {"type": "add_items", "group": group, "symbols": ["600519.SH"]}
+                    for group in targets
+                ])
+                self.assertTrue(result["response"]["ok"], result)
+                self.assertEqual(len(result["writes"]), 2)
+                groups = result["response"]["data"]["groups"]
+                self.assertCountEqual([group["id"] for group in groups], targets)
+                for group in groups:
+                    self.assertEqual(group["symbols"].count("600519.SH"), 1)
+
     def test_partial_failure_stops_remaining_writes_without_replay(self):
         result = self.push(
             [{"type": "add_items", "group": "0_1", "symbols": ["600519.SH", "300750.CYB", "600036.SH"]}],

@@ -36,7 +36,7 @@ class Element {
       ...child.querySelectorAll(selector),
     ]);
   }
-  fire(type) { return this.events[type]({ preventDefault() {} }); }
+  fire(type) { return (this.events[type] || this["on" + type])({ preventDefault() {} }); }
 }
 
 const ready = { configured: true, cache_stale: false, auth_mode: "password" };
@@ -44,7 +44,7 @@ const cloud = { id: "cloud", ths_id: "0_1", name: "云端", readonly: false, sym
 const other = { id: "other", ths_id: "0_2", name: "关注", readonly: false, symbols: ["600519.SH"] };
 const ok = (data) => ({ ok: true, status: 200, json: async () => ({ ok: true, data }) });
 
-async function workbench({ status = ready, groups = [cloud, other], confirm = () => true, sync, mutate } = {}) {
+async function workbench({ status = ready, groups = [cloud, other], confirm = () => true, sync, mutate, market } = {}) {
   const document = new Element();
   document.documentElement = new Element();
   document.createElement = () => new Element();
@@ -60,6 +60,7 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
     },
     fetch: async (url, options) => {
       if (url === "/api/status") return ok(status);
+      if (url === "/api/market") return ok(market ? market() : null);
       if (url === "/api/catalog" || url === "/api/etfs" || url.startsWith("/api/quotes?")) return ok({});
       if (url === "/api/groups" && !options.method) return ok({ groups });
       if (initial && url === "/api/refresh" && options.method === "POST") {
@@ -78,6 +79,26 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
     select: (id) => find("#group-list").children.find((button) => button.dataset.groupId === id).fire("click"),
   };
 }
+
+test("全市场概况独立于分组，手动刷新更新成交额，缺数据不保留旧值", async () => {
+  const snapshot = { up: 4200, flat: 82, down: 987, as_of: "2026-12-21T14:59:00+08:00" };
+  const results = [{ ...snapshot, amount: 1368e9 }, { ...snapshot, amount: 920e9 }, null];
+  const page = await workbench({ market: () => results.shift() });
+  const labels = () => page.find("#market-breadth").querySelectorAll(".breadth-label")[0].children.map(el => el.textContent);
+  assert.deepEqual(labels(), ["涨 4200", "平 82", "跌 987"]);
+  assert.equal(page.find("#market-amount").textContent, "1.37 万亿");
+  page.select("other");
+  await new Promise(setImmediate);
+  assert.equal(results.length, 2);
+  page.find("#reload-quotes").fire("click");
+  await new Promise(setImmediate);
+  assert.equal(page.find("#market-amount").textContent, "9200 亿");
+  page.find("#reload-quotes").fire("click");
+  await new Promise(setImmediate);
+  assert.equal(page.find("#market-amount").textContent, "—");
+  assert.equal(page.find("#market-breadth").querySelectorAll(".breadth-label").length, 0);
+  assert.equal(page.find("#stock-rows").children.length, 1);
+});
 
 test("写入失败后切换云端分组仍禁止编辑，刷新成功后恢复", async () => {
   const page = await workbench({
@@ -107,7 +128,7 @@ test("写入失败后切换云端分组仍禁止编辑，刷新成功后恢复",
 test("只读分组不能通过按钮或提交事件修改", async () => {
   const page = await workbench({ groups: [{ ...cloud, readonly: true }] });
   assert.equal(page.remove().disabled, true);
-  assert.equal(page.find("#stock-rows").querySelectorAll(".replace-symbol")[0].disabled, true);
+  assert.equal(page.find("#stock-rows").querySelectorAll(".edit-groups")[0].disabled, true);
   assert.equal(page.find("#confirm-add").disabled, true);
   assert.equal(page.find("#delete-group").disabled, true);
   page.find("#stock-symbols").value = "000001.SZ";
@@ -183,25 +204,50 @@ test("按服务端确认数提示，旧页面重复提交不提示已保存", as
   assert.equal(await submit(0), "未确认到新增股票");
 });
 
-test("ETF 只展示交易所，替换时保留同花顺市场类型，下一次添加恢复普通模式", async () => {
+test("修改分组允许同一只 ETF 加入多个组，仅提交真正变动，保留市场后缀", async () => {
   const etfs = { ...cloud, symbols: ["510300.SHETF", "159949.SZETF"] };
+  const own = { id: "self", ths_id: "__selfstock__", name: "我的自选", symbols: [] };
+  const locked = { id: "dynamic", ths_id: "0_3", name: "动态", symbols: ["510300.SHETF"], readonly: true };
   const page = await workbench({
-    groups: [etfs], mutate: () => ok({ groups: [etfs], status: ready }),
+    groups: [etfs, other, own, locked],
+    mutate: () => ok({ groups: [etfs, { ...other, symbols: [...other.symbols, "510300.SHETF"] },
+      { ...own, symbols: ["510300.SHETF"] }, locked], status: ready }),
   });
   const rows = page.find("#stock-rows");
   assert.deepEqual(rows.querySelectorAll(".exchange").map(el => el.textContent), ["SH", "SZ"]);
-  rows.querySelectorAll(".replace-symbol")[0].fire("click");
-  page.find("#stock-symbols").value = "159949.SZ";
-  await page.find("#stock-form").fire("submit");
+  rows.querySelectorAll(".edit-groups")[0].fire("click");
+  const checks = page.find("#membership-list").querySelectorAll(".group-check");
+  assert.deepEqual(checks.map(el => el.checked), [true, false, false, true]);
+  assert.equal(checks[3].disabled, true);
+  function toggle(input) {
+    input.checked = !input.checked;
+    input.fire("change");
+  }
+  toggle(checks[0]);
+  toggle(checks[0]);
+  assert.equal(page.find("#save-membership").disabled, true);
+  await page.find("#membership-form").fire("submit");
   assert.equal(page.calls.length, 0);
-  page.find("#stock-symbols").value = "000001.SZ";
-  await page.find("#stock-form").fire("submit");
+  toggle(checks[1]);
+  toggle(checks[2]);
+  await page.find("#membership-form").fire("submit");
+  assert.equal(page.calls.length, 1);
+  assert.equal(page.calls[0].url, "/api/symbols/510300.SHETF/groups");
   assert.equal(page.calls[0].options.method, "PATCH");
-  assert.deepEqual(JSON.parse(page.calls[0].options.body), { old: "510300.SHETF", new: "000001.SZ" });
-  page.find("#show-add").fire("click");
-  page.find("#stock-symbols").value = "600519.SH";
-  await page.find("#stock-form").fire("submit");
-  assert.equal(page.calls[1].options.method, "POST");
+  assert.deepEqual(JSON.parse(page.calls[0].options.body), { changes: { other: true, self: true } });
+  rows.querySelectorAll(".name-link")[0].fire("click");
+  page.find("#detail-groups").fire("click");
+  assert.ok(page.find("#membership-list").querySelectorAll(".group-check").every(el => el.checked));
+});
+
+test("日 K 只在详情主动切换时加载，分组列表不预取", async () => {
+  const page = await workbench({ mutate: () => ok(null) });
+  page.find("#stock-rows").querySelectorAll(".name-link")[0].fire("click");
+  assert.equal(page.calls.length, 0);
+  page.find("#show-daily").fire("click");
+  assert.equal(page.calls[0].url, "/api/daily?symbol=600519.SH");
+  page.find("#show-intraday").fire("click");
+  assert.equal(page.calls.length, 1);
 });
 
 test("进行中的写入不会被重复点击或回车重放", async () => {

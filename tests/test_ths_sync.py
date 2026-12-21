@@ -72,6 +72,21 @@ class TestTHSValidation(unittest.TestCase):
         })
         self.assertIsNone(ths_quotes._parse_intraday([]))
 
+    def test_daily_keeps_sixty_sessions_with_warmup_for_mas(self):
+        rows = [(f"day-{i}", i + .2, i, i + .5, i - .5, 100) for i in range(1, 80)]
+        bars = ths_quotes._parse_daily(rows)
+        self.assertEqual(len(bars), 60)
+        self.assertEqual(bars[0], {
+            "date": "day-20", "open": 20.2, "close": 20, "high": 20.5, "low": 19.5,
+            "ma5": 18, "ma10": 15.5, "ma20": 10.5,
+        })
+        self.assertEqual(bars[-1]["ma20"], 69.5)
+        short = ths_quotes._parse_daily(rows[:5])
+        self.assertIsNone(short[3]["ma5"])
+        self.assertEqual(short[4]["ma5"], 3)
+        self.assertIsNone(short[4]["ma10"])
+        self.assertIsNone(ths_quotes._parse_daily([("bad", 3, "-", 4, 2)]))
+
     def test_remote_group_gets_stable_local_id_and_binding(self):
         groups = ths_sync._validate_groups(
             [_remote_group("0_1", "观察", ["600519.sh"])], source="同花顺"
@@ -268,7 +283,7 @@ class TestTHSSync(unittest.TestCase):
             self.assertTrue(ths_sync.get_status()["cache_stale"])
             for fn, args in (
                 (ths_sync.add_group, ("新组",)),
-                (ths_sync.replace_symbol, (original["id"], "600519.SH", "000001.SZ")),
+                (ths_sync.update_symbol_groups, ("600519.SH", {original["id"]: False})),
                 (ths_sync.remove_group, (original["id"],)),
                 (ths_sync.add_symbols, (original["id"], ["000001.SZ"])),
                 (ths_sync.remove_symbols, (original["id"], ["600519.SH"])),
@@ -345,29 +360,37 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(remote.call_count, 2)
         self.assertEqual(remote.call_args.kwargs["operations"][0]["symbols"], ["000001.SZ", "000001.ZS"])
 
-    def test_replace_only_removes_old_after_cloud_readback(self):
-        old, new = "510300.SHETF", "000001.SZ"
-        _seed_watchlist([_local_group("a", "观察", [old], "0_1")])
-        with patch.object(ths_sync, "_remote_call", return_value={
-            "groups": [_remote_group("0_1", "观察", [old])],
-        }) as remote:
-            with self.assertRaisesRegex(ths_sync.THSSyncError, "未确认新标的"):
-                ths_sync.replace_symbol("a", old, new)
+    def test_membership_waits_for_all_additions_before_removing(self):
+        symbol = "510300.SHETF"
+        _seed_watchlist([
+            _local_group("a", "原组", [symbol], "0_1"),
+            _local_group("b", "观察", [], "0_2"),
+            _local_group("c", "我的自选", [], "__selfstock__"),
+        ])
+        partial = [
+            _remote_group("0_1", "原组", [symbol]),
+            _remote_group("0_2", "观察", [symbol]),
+            _remote_group("__selfstock__", "我的自选", []),
+        ]
+        with patch.object(ths_sync, "_remote_call", return_value={"groups": partial}) as remote:
+            with self.assertRaisesRegex(ths_sync.THSSyncError, "未确认全部新增"):
+                ths_sync.update_symbol_groups(symbol, {"a": False, "b": True, "c": True})
             self.assertEqual(remote.call_count, 1)
             self.assertEqual(remote.call_args.kwargs["operations"], [
-                {"type": "add_items", "group": "0_1", "symbols": [new]}
+                {"type": "add_items", "group": "0_2", "symbols": [symbol]},
+                {"type": "add_items", "group": "__selfstock__", "symbols": [symbol]},
             ])
-        self.assertEqual(ths_sync.list_groups()[0]["symbols"], [old])
+        self.assertEqual(ths_sync.list_groups()[0]["symbols"], [symbol])
 
-        with patch.object(ths_sync, "_remote_call", side_effect=[
-            {"groups": [_remote_group("0_1", "观察", [old, new])]},
-            {"groups": [_remote_group("0_1", "观察", [new])]},
-        ]) as remote:
-            result = ths_sync.replace_symbol("a", old, new)
-            self.assertEqual(remote.call_args.kwargs["operations"], [
-                {"type": "remove_items", "group": "0_1", "symbols": [old]}
-            ])
-        self.assertEqual(result[0]["symbols"], [new])
+    def test_membership_rejects_readonly_before_submitting_anything(self):
+        _seed_watchlist([
+            _local_group("a", "观察", [], "0_1"),
+            _local_group("b", "动态", ["600519.SH"], "0_2", readonly=True),
+        ])
+        with patch.object(ths_sync, "_remote_call") as remote:
+            with self.assertRaisesRegex(ths_sync.THSSyncError, "只读"):
+                ths_sync.update_symbol_groups("600519.SH", {"a": True, "b": False})
+            remote.assert_not_called()
 
     def test_add_group_writes_to_remote_immediately(self):
         final_remote = [_remote_group("0_3", "新组", [])]
@@ -934,6 +957,25 @@ class TestTHSWeb(unittest.TestCase):
         response = self.client.get("/api/groups", headers=self.headers)
         self.assertEqual(response.status_code, 200)
 
+    def test_market_aggregates_three_exchanges_only_on_the_same_date(self):
+        rows = [
+            {"f104": 1800, "f105": 410, "f106": 40, "f6": 610e9, "f124": 1797836400},
+            {"f104": 2500, "f105": 330, "f106": 35, "f6": 740e9, "f124": 1797836400},
+            {"f104": 320, "f105": 30, "f106": 3, "f6": 8e9, "f124": 1797836340},
+        ]
+        with patch.object(ths_quotes.requests.Session, "get") as fetch:
+            def summary(markets):
+                fetch.return_value.json.return_value = {"data": {"diff": markets}}
+                return self.client.get("/api/market", headers=self.headers).get_json()["data"]
+
+            self.assertEqual(summary(rows), {
+                "up": 4620, "down": 770, "flat": 78, "amount": 1358e9,
+                "as_of": "2026-12-21T14:59:00+08:00",
+            })
+            self.assertIsNone(summary(rows[:2]))
+            self.assertIsNone(summary([*rows[:2], dict(rows[2], f124=1797836340 - 86400)]))
+            self.assertIsNone(summary([*rows[:2], dict(rows[2], f105="-")]))
+
     def test_api_rejects_cross_site_origin(self):
         response = self.client.post(
             "/api/groups",
@@ -1086,30 +1128,39 @@ class TestTHSWeb(unittest.TestCase):
             )
             self.assertEqual(response.get_json()["data"]["groups"], [])
 
-    def test_patch_symbol_uses_cloud_and_rejects_invalid_or_duplicate_input(self):
-        original = ["510300.SHETF", "600519.SH"]
-        url = "/api/groups/a/symbols"
+    def test_symbol_memberships_only_change_selected_groups(self):
+        symbol = "510300.SHETF"
+        url = "/api/symbols/510300.shetf/groups"
+        joined = [
+            _remote_group("0_1", "原组", [symbol]),
+            _remote_group("0_2", "关注", [symbol]),
+            _remote_group("0_3", "保留", [symbol]),
+        ]
         with (
             patch.dict(os.environ, {"OMG_THS_COOKIES": "userid=sample"}),
             patch.object(ths_sync, "_remote_call", side_effect=[
-                {"groups": [_remote_group("0_1", "观察", [*original, "000001.SZ"])]},
-                {"groups": [_remote_group("0_1", "观察", ["600519.SH", "000001.SZ"])]},
+                {"groups": joined},
+                {"groups": [dict(joined[0], symbols=[]), *joined[1:]]},
             ]) as remote,
         ):
-            _seed_watchlist([_local_group("a", "观察", original, "0_1")])
-            for invalid in (123, "600519.SH"):
-                response = self.client.patch(
-                    url, headers=self.headers, json={"old": original[0], "new": invalid}
-                )
+            _seed_watchlist([
+                _local_group("a", "原组", [symbol], "0_1"),
+                _local_group("b", "关注", [], "0_2"),
+                _local_group("c", "保留", [symbol], "0_3"),
+            ])
+            for invalid in (None, [], {}, {"a": "false"}):
+                response = self.client.patch(url, headers=self.headers, json={"changes": invalid})
                 self.assertEqual(response.status_code, 400)
+            self.assertEqual(self.client.patch("/api/groups/a/symbols", headers=self.headers).status_code, 405)
             remote.assert_not_called()
-            response = self.client.patch(
-                url, headers=self.headers, json={"old": original[0], "new": "000001.sz"}
-            )
+            response = self.client.patch(url, headers=self.headers, json={"changes": {"a": False, "b": True}})
             self.assertEqual(response.status_code, 200)
-            self.assertEqual(remote.call_count, 2)
+            self.assertEqual([c.kwargs["operations"] for c in remote.call_args_list], [
+                [{"type": "add_items", "group": "0_2", "symbols": [symbol]}],
+                [{"type": "remove_items", "group": "0_1", "symbols": [symbol]}],
+            ])
         groups = response.get_json()["data"]["groups"]
-        self.assertEqual(groups[0]["symbols"], ["600519.SH", "000001.SZ"])
+        self.assertEqual([g["symbols"] for g in groups], [[], [symbol], [symbol]])
 
     def test_removed_local_actions_cannot_be_triggered_from_old_tabs(self):
         with patch.object(ths_sync, "_remote_call") as remote:

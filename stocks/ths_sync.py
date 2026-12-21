@@ -405,13 +405,13 @@ def _cloud_settings(data: dict[str, Any]) -> dict[str, Any]:
     return settings
 
 
-def _apply_operation(
-    data: dict[str, Any], settings: dict[str, Any], operation: dict[str, Any]
+def _apply_operations(
+    data: dict[str, Any], settings: dict[str, Any], *operations: dict[str, Any]
 ) -> list[dict[str, Any]]:
     # 先持久化未知状态；远端写入后即使磁盘故障或进程退出，也必须刷新才能继续。
     data["cache_stale"] = True
     _save_watchlist(**data)
-    result = _remote_call("push", settings, operations=[operation])
+    result = _remote_call("push", settings, operations=list(operations))
     remote = _validate_groups(result.get("groups"), source="同花顺")
     return _save_remote_groups(data, remote, settings["account_key"])
 
@@ -432,7 +432,7 @@ def add_group(name: str) -> list[dict[str, Any]]:
         settings = _cloud_settings(data)
         if _find_group(data["groups"], name) is not None:
             raise THSSyncError(f"分组已存在：{name}")
-        return _apply_operation(data, settings, {"type": "add_group", "name": name})
+        return _apply_operations(data, settings, {"type": "add_group", "name": name})
 
 
 def remove_group(group_id: str) -> list[dict[str, Any]]:
@@ -446,7 +446,7 @@ def remove_group(group_id: str) -> list[dict[str, Any]]:
             raise THSSyncError("“我的自选”不能删除，只能编辑其中股票")
         if not group.get("ths_id"):
             raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
-        return _apply_operation(
+        return _apply_operations(
             data,
             settings,
             {"type": "delete_group", "group": group["ths_id"], "name": group["name"]},
@@ -455,14 +455,13 @@ def remove_group(group_id: str) -> list[dict[str, Any]]:
 
 def _editable_group(
     data: dict[str, Any], group_id: str
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     group = _require_group(data["groups"], group_id)
     if group["readonly"]:
         raise THSSyncError("该分组为只读")
-    settings = _cloud_settings(data)
     if not group.get("ths_id"):
         raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
-    return group, settings
+    return group
 
 
 def add_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:
@@ -477,12 +476,13 @@ def add_symbols_with_count(
     normalized = _dedupe(_normalize_symbol(symbol) for symbol in symbols)
     with _watchlist_lock():
         data = _load_watchlist()
-        group, settings = _editable_group(data, group_id)
+        settings = _cloud_settings(data)
+        group = _editable_group(data, group_id)
         existing = set(group["symbols"])
         added = [symbol for symbol in normalized if symbol not in existing]
         if not added:
             return list_groups(), 0
-        groups = _apply_operation(
+        groups = _apply_operations(
             data,
             settings,
             {"type": "add_items", "group": group["ths_id"], "symbols": added},
@@ -491,44 +491,49 @@ def add_symbols_with_count(
         return groups, len(set(added).intersection(confirmed))
 
 
-def replace_symbol(group_id: str, old: str, new: str) -> list[dict[str, Any]]:
-    """回读同花顺确认新标的已加入后，再移除旧标的。"""
-    old, new = _normalize_symbol(old), _normalize_symbol(new)
+def update_symbol_groups(symbol: str, changes: dict[str, bool]) -> list[dict[str, Any]]:
+    """只修改用户勾选发生变化的云端分组。先确认所有新增，再执行移除。"""
+    symbol = _normalize_symbol(symbol)
     with _watchlist_lock():
         data = _load_watchlist()
-        group, settings = _editable_group(data, group_id)
-        symbols = group["symbols"]
-        if old not in symbols:
-            raise THSSyncError("原标的已不在本组，请刷新")
-        if new in symbols:
-            raise THSSyncError("新标的已在本组")
-        ths_id = group["ths_id"]
-        added = _apply_operation(
-            data, settings, {"type": "add_items", "group": ths_id, "symbols": [new]}
-        )
-        confirmed = _require_group(added, group["id"])["symbols"]
-        if new not in confirmed:
-            raise THSSyncError("未确认新标的已加入，已停止移除原标的")
-        if old not in confirmed:
-            return added
-        result = _apply_operation(
-            _load_watchlist(), settings, {"type": "remove_items", "group": ths_id, "symbols": [old]}
-        )
-        final = _require_group(result, group["id"])["symbols"]
-        if old in final or new not in final:
-            raise THSSyncError("未确认替换完成，请同步自选后查看")
-        return result
+        settings = _cloud_settings(data)
+        additions, removals = [], []
+        for group_id, selected in changes.items():
+            group = _editable_group(data, group_id)
+            if (symbol in group["symbols"]) == selected:
+                raise THSSyncError("股票所属分组已变化，请同步自选后重新选择")
+            operations = additions if selected else removals
+            operations.append({
+                "type": "add_items" if selected else "remove_items",
+                "group": group["ths_id"], "symbols": [symbol],
+            })
+
+        if additions:
+            groups = _apply_operations(data, settings, *additions)
+            for group_id, selected in changes.items():
+                if selected and symbol not in _require_group(groups, group_id)["symbols"]:
+                    raise THSSyncError("同花顺未确认全部新增，未执行移除，请同步自选后核对")
+            if not removals:
+                return groups
+            data = _load_watchlist()
+
+        groups = _apply_operations(data, settings, *removals)
+        for group_id, selected in changes.items():
+            if (symbol in _require_group(groups, group_id)["symbols"]) != selected:
+                raise THSSyncError("同花顺未确认全部分组变更，请同步自选后核对")
+        return groups
 
 
 def remove_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:
     normalized = set(_normalize_symbol(symbol) for symbol in symbols)
     with _watchlist_lock():
         data = _load_watchlist()
-        group, settings = _editable_group(data, group_id)
+        settings = _cloud_settings(data)
+        group = _editable_group(data, group_id)
         removed = [symbol for symbol in group["symbols"] if symbol in normalized]
         if not removed:
             return list_groups()
-        return _apply_operation(
+        return _apply_operations(
             data,
             settings,
             {"type": "remove_items", "group": group["ths_id"], "symbols": removed},
