@@ -38,6 +38,16 @@ class TestTHSBridgeContract(unittest.TestCase):
             mode,
         )
 
+    def test_review_fetches_only_builtin_self_stocks(self):
+        result = self.run_bridge({
+            "action": "fetch", "cookies": {"userid": "synthetic"}, "self_only": True,
+        })
+        self.assertTrue(result["response"]["ok"], result)
+        group, = result["response"]["data"]["groups"]
+        self.assertEqual(group["id"], "__selfstock__")
+        self.assertEqual(group["symbols"], ["000001.ZS", "000001.SZ", "510300.SHETF"])
+        self.assertEqual(result["writes"], [])
+
     def test_group_creation_and_deletion_use_real_library_methods(self):
         result = self.push([
             {"type": "add_group", "name": "新组"},

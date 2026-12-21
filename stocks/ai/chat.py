@@ -7,6 +7,7 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from typing import Any, Optional
 
 from stocks import review_data
@@ -139,7 +140,9 @@ def ask_once(
         limit = MAX_TOOLS_RESEARCH if research else MAX_TOOLS
     tool_schemas = ai_tools.schemas()
     if not daily:
-        return _tool_loop(oai, model, messages, tool_schemas, limit)
+        # 日复盘的追问按需取证，仍沿用复盘的自选来源。
+        with review_data.snapshot() if _has_system(messages, SYSTEM_HTML_REVIEW) else nullcontext():
+            return _tool_loop(oai, model, messages, tool_schemas, limit)
 
     timing = os.getenv("OMG_REVIEW_TIMING") == "1"
     with review_data.snapshot():

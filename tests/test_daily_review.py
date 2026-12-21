@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pandas as pd
 import requests
 
-from stocks import ana, leaders, market, mood, review_data, rot, strength, watch_advice, watch_list
+from stocks import ana, leaders, market, mood, review_data, rot, strength, ths_sync, watch_advice, watch_list
 from stocks.ai import chat, daily_review, tools
 from stocks.stock_models import StockCurrentPrice
 
@@ -26,6 +26,7 @@ class TestDailyReview(unittest.TestCase):
         quote = StockCurrentPrice("600000", "样本", 10, 1, 100, day)
         with (
             patch.object(daily_review, "MARKET_TOOLS", ("hot", "watch_advice", "list")),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=None) as cloud,
             patch.object(ana, "concept_strength_top10", return_value={day: rows}) as hot,
             patch.object(market, "get_index_current_price", return_value=quote) as index,
             patch.object(watch_list, "get_watch_list_current_price", return_value=[quote]) as watch,
@@ -38,6 +39,9 @@ class TestDailyReview(unittest.TestCase):
             self.assertEqual(len(result["hot"]["data"][day]), 10)
             self.assertEqual(len(tags.call_args.args[1]), 15)
             self.assertEqual(index.call_count, 3)
+            cloud.assert_called_once()
+            self.assertIn("my_list.txt", result["list"]["data"]["watch_source"])
+            self.assertEqual(result["list"]["data"]["watch_source"], result["watch_advice"]["data"]["watch_source"])
             watch.assert_called_once_with(print_result=False)
             self.assertFalse(review_data.active())
             self.assertEqual(tools.call("hot", {"days": 10, "top": 10}), result["hot"])
@@ -46,6 +50,55 @@ class TestDailyReview(unittest.TestCase):
             hot.assert_called_once_with(days=10, top=15, print_result=False)
             self.assertEqual(watch.call_count, 2)
             self.assertEqual(index.call_count, 6)
+
+    def test_daily_tools_use_one_cloud_list_and_separate_non_equities(self):
+        symbols = ["000001.SZ", "000001.ZS", "510300.SHETF", "600519.SH"]
+        quotes = {s: {"name": s, "price": 11, "pct": 1.2} for s in symbols[:-1]}
+        with (
+            patch.object(daily_review, "MARKET_TOOLS", ("watch_advice", "list")),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=symbols) as cloud,
+            patch("stocks.ths_quotes.quotes", return_value=quotes) as fetch,
+            patch.object(market, "get_index_current_price", return_value=None),
+            patch.object(ana, "concept_strength_top10", return_value={}),
+            patch.object(watch_advice, "analyze", return_value={"items": []}) as analyze,
+            patch.object(watch_list, "get_watch_list_current_price") as local,
+        ):
+            result = daily_review.collect()
+        cloud.assert_called_once()
+        fetch.assert_called_once_with(symbols)
+        local.assert_not_called()
+        data = result["list"]["data"]
+        self.assertEqual(data["watch_source"], "同花顺 · 我的自选")
+        self.assertEqual([r["code"] for r in data["watchlist"]], ["000001", "600519"])
+        self.assertIsNone(data["watchlist"][1]["price"])
+        self.assertEqual(set(data["other_instruments"]), {"000001.ZS", "510300.SHETF"})
+        self.assertEqual([s.code for s in analyze.call_args.kwargs["watch_rows"]], ["000001", "600519"])
+
+    def test_empty_cloud_and_fetch_failure_never_load_the_file(self):
+        with (
+            patch.object(daily_review, "MARKET_TOOLS", ("watch_advice", "list")),
+            patch.object(ths_sync, "fetch_self_stocks", side_effect=[[], ths_sync.THSSyncError("登录失败")]),
+            patch.object(market, "get_index_current_price", return_value=None),
+            patch.object(ana, "concept_strength_top10", return_value={}),
+            patch.object(watch_list, "get_watch_list_current_price") as local,
+        ):
+            empty = daily_review.collect()
+            failed = daily_review.collect()
+        local.assert_not_called()
+        self.assertEqual(empty["list"]["data"]["watchlist"], [])
+        self.assertIn("watchlist:empty", empty["watch_advice"]["data"]["errors"])
+        self.assertIn("登录失败", failed["watch_advice"]["error"])
+        self.assertIn("登录失败", failed["list"]["error"])
+
+    def test_followup_uses_daily_source_only_in_daily_skill(self):
+        with (
+            patch.object(chat, "_tool_loop", side_effect=lambda *a, **kw: review_data.active()),
+            patch.object(daily_review, "collect") as collect,
+        ):
+            messages = [{"role": "system", "content": chat.SYSTEM_HTML_REVIEW}]
+            self.assertTrue(chat.ask_once(None, "test", messages))
+            self.assertFalse(chat.ask_once(None, "test", []))
+            collect.assert_not_called()
 
     def test_hot_and_rotation_fetch_and_clean_once_per_concept(self):
         dates = pd.bdate_range(end="2026-12-21", periods=12).strftime("%Y-%m-%d")
@@ -75,6 +128,7 @@ class TestDailyReview(unittest.TestCase):
         with (
             review_data.snapshot(),
             patch.object(daily_review, "MARKET_TOOLS", ("hot", "watch_advice")),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=[]),
             patch.object(watch_advice, "analyze", return_value={"items": []}),
             patch.object(ana, "concept_strength_top10", side_effect=[
                 TimeoutError("timeout"), {"2026-12-21": [("行业", 1.0)]}

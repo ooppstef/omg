@@ -1,486 +1,793 @@
 (() => {
   "use strict";
 
+  const $ = selector => document.querySelector(selector);
+  const all = selector => document.querySelectorAll(selector);
+  const on = (selector, event, handler) => $(selector).addEventListener(event, handler);
+  const el = (tag, cls, text) => {
+    const item = document.createElement(tag);
+    if (cls) item.className = cls;
+    if (text != null) item.textContent = text;
+    return item;
+  };
+  const paths = {
+    sun:"M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0",
+    moon:"M20.5 14A9 9 0 0 1 10 3.5a9 9 0 1 0 10.5 10.5Z",
+    plus:"M5 12h14M12 5v14", close:"M6 6l12 12M18 6 6 18", check:"m4 12 5 5L20 6",
+    search:"M17 10.5a6.5 6.5 0 1 1-13 0 6.5 6.5 0 1 1 13 0ZM15.5 15.5 21 21",
+    refresh:"M20 10a8 8 0 1 0-1 6M20 4v6h-6",
+    sync:"M3 7h17l-4-4M21 17H4l4 4",
+    edit:"M4 16 16 4a2.8 2.8 0 0 1 4 4L8 20l-5 1ZM14 6l4 4",
+    more:"M4 12h.7M11.7 12h.7M19.3 12h.7",
+    info:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.2",
+    trash:"M3 6h18M6 6l1 15h10l1-15M10 6V3h4v3M10 10v7m4-7v7",
+    folder:"M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
+    star:"m12 2 3 6.4 7 1-5 5 .9 7L12 18l-6 3.4 1-7-5-5 7-1Z",
+    copy:"M8 8h13v13H8ZM4 16H3V3h13v1",
+    remove:"M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12h8",
+    menu:"M3 6h18M3 12h18M3 18h18",
+  };
+  function draw(node, name, size = 17) {
+    node.innerHTML = '<svg aria-hidden="true" width="' + size + '" height="' + size +
+      '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' +
+      (name === "more" ? 3.4 : 1.75) + '" stroke-linecap="round" stroke-linejoin="round"><path d="' + paths[name] + '"/></svg>';
+    return node;
+  }
+
   const state = {
-    groups: [],
-    selectedGroupId: null,
-    status: null,
-    busy: false,
+    groups: [], status: {}, busy: false, syncing: false, catalog: {}, quotes: {},
+    id: window.localStorage.getItem("omg-ths-group"), selected: new Set(), basket: new Set(),
+    sort: "", direction: 0, replacing: null,
   };
+  const group = () => state.groups.find(item => item.id === state.id);
+  const cloudReady = () => !state.syncing && state.status.configured && !state.status.cache_stale;
+  const editable = item => !!item?.ths_id && !item.readonly && cloudReady();
+  const canEdit = item => !state.busy && editable(item);
+  const groupPath = (item, action = "") => "/api/groups/" + encodeURIComponent(item.id) + action;
+  const indexes = ["000001.ZS", "399001.ZS", "399006.ZS"];
+  const stockName = symbol => state.quotes[symbol]?.name || state.catalog[symbol]?.[0] || "";
+  const market = symbol => symbol.split(".").at(-1);
+  const code = symbol => symbol.split(".")[0];
+  const exchange = symbol => market(symbol).replace(/^(SH|SZ)ETF$/, "$1");
+  const displayCode = symbol => code(symbol) + "." + exchange(symbol);
+  const label = symbol => stockName(symbol) || (market(symbol) === "ZS" ? "同花顺指数" : "暂无名称");
+  const tone = n => n > 0 ? "up" : n < 0 ? "down" : "";
+  const digits = symbol => market(symbol).endsWith("ETF") ? 3 : 2;
+  const fmt = (n, precision = 2) => Number.isFinite(n) ? n.toFixed(precision) : "—";
+  const signed = (n, precision = 2) => (n > 0 ? "+" : "") + fmt(n, precision);
+  const pct = n => n == null ? "—" : signed(n) + "%";
+  const amount = n => n == null ? "—" : n >= 1e8 ? fmt(n / 1e8) + "亿" : fmt(n / 1e4, 1) + "万";
+  const when = value => value ? value.slice(5, 16).replace("T", " ").replace("-", "/") : "—";
+  const countLabel = n => n + " 只";
 
-  const elements = {
-    status: document.querySelector("#connection-status"),
-    statusText: document.querySelector("#status-text"),
-    lastRefresh: document.querySelector("#last-refresh"),
-    groupList: document.querySelector("#group-list"),
-    groupCount: document.querySelector("#group-count"),
-    groupForm: document.querySelector("#group-form"),
-    groupName: document.querySelector("#group-name"),
-    currentGroupName: document.querySelector("#current-group-name"),
-    stockSummary: document.querySelector("#stock-summary"),
-    copyGroup: document.querySelector("#copy-group"),
-    renameGroup: document.querySelector("#rename-group"),
-    deleteGroup: document.querySelector("#delete-group"),
-    stockSearch: document.querySelector("#stock-search"),
-    stockForm: document.querySelector("#stock-form"),
-    stockSymbols: document.querySelector("#stock-symbols"),
-    stockRows: document.querySelector("#stock-rows"),
-    emptyState: document.querySelector("#empty-state"),
-    refreshButton: document.querySelector("#refresh-button"),
-    refreshTitle: document.querySelector("#refresh-button .source-card-title"),
-    toastRegion: document.querySelector("#toast-region"),
-    themeToggle: document.querySelector("#theme-toggle"),
-  };
-
-  async function api(path, options = {}) {
-    const response = await fetch(path, {
-      ...options,
-      headers: {
-        "Content-Type": "application/json",
-        "X-OMG-Requested-With": "omg-ths-web",
-        ...(options.headers || {}),
-      },
+  async function api(url, method, body) {
+    const response = await fetch(url, {
+      method,
+      headers: {"Content-Type":"application/json", "X-OMG-Requested-With":"omg-ths-web"},
+      body: body ? JSON.stringify(body) : undefined,
     });
-    const payload = await response.json().catch(() => null);
-    if (!response.ok || !payload || !payload.ok) {
-      const message = payload && payload.error ? payload.error : `请求失败（${response.status}）`;
-      const error = new Error(message);
-      if (payload && payload.status) error.status = payload.status;
+    const result = await response.json().catch(() => null);
+    if (!response.ok || !result?.ok) {
+      const error = new Error(result?.error || "请求失败，请检查本机服务");
+      error.status = result?.status;
       throw error;
     }
-    return payload.data;
+    return result.data;
   }
 
   function toast(message, kind = "success") {
-    const node = document.createElement("div");
-    node.className = "toast";
+    const node = el("div", "toast", message);
     node.dataset.kind = kind;
-    node.textContent = message;
-    elements.toastRegion.append(node);
-    window.setTimeout(() => node.remove(), 4200);
-  }
-
-  function formatTime(value) {
-    if (!value) return "尚未刷新";
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return "尚未刷新";
-    return `上次刷新 ${new Intl.DateTimeFormat("zh-CN", {
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-    }).format(date)}`;
+    $("#toast-region").append(node);
+    window.setTimeout(() => node.remove(), 4000);
   }
 
   function renderStatus() {
-    const status = state.status;
-    if (!status) return;
-    const ready = status.configured;
-    const stale = Boolean(status.cache_stale);
-    elements.status.dataset.state = !ready ? "missing" : stale ? "stale" : "ready";
-    elements.statusText.textContent = !ready
-      ? "尚未配置 .env"
-      : stale
-        ? "缓存状态未知，请刷新"
-        : `${status.auth_mode === "cookie" ? "Cookie" : "账号密码"}已配置`;
-    elements.lastRefresh.textContent = formatTime(status.last_refresh_at);
+    const s = state.status;
+    const stale = !s.configured || s.cache_stale;
+    const date = s.last_refresh_at ? new Date(s.last_refresh_at) : null;
+    const time = date && (date.toDateString() === new Date().toDateString()
+      ? date.toLocaleTimeString("zh-CN", {hour:"2-digit", minute:"2-digit", hour12:false})
+      : date.toLocaleDateString("zh-CN", {month:"2-digit", day:"2-digit"}));
+    $("#connection-status").dataset.state = !stale && time ? "ready" : "waiting";
+    $("#status-text").textContent = !s.configured ? "账号未配置" : s.cache_stale ? "需要同步" :
+      time ? "同花顺 · " + time : "尚未同步";
+    $("#connection-status").title = date ? "上次同步 " + date.toLocaleString("zh-CN") : "未同步";
+    $("#notice").hidden = !stale;
+    $("#notice").textContent = s.configured ? "当前仅可查看上次同步结果，请同步自选后再编辑。" :
+      "请在 .env 配置同花顺账号并重启工作台。";
   }
 
-  function applyStatus(status) {
-    state.status = status;
-    renderStatus();
-    renderStocks();
-  }
-
-  function handleError(error) {
-    if (error.status) applyStatus(error.status);
-    toast(error.message, "error");
-  }
-
-  function selectedGroup() {
-    return state.groups.find((group) => group.id === state.selectedGroupId) || null;
-  }
-
-  function canEditCloud() {
-    return !state.busy && state.status?.configured === true && !state.status.cache_stale;
-  }
-
-  function canEdit(group) {
-    return !state.busy && Boolean(group) && !group.readonly &&
-      (group.kind === "review" || canEditCloud());
-  }
-
-  function updateControls() {
-    const group = selectedGroup();
-    elements.refreshButton.disabled = state.busy;
-    elements.groupForm.querySelector("button").disabled = !canEditCloud();
-    elements.stockForm.querySelector("button").disabled = !canEdit(group);
-    elements.copyGroup.disabled = state.busy || !group;
-    elements.renameGroup.disabled = state.busy || !group || group.kind !== "review";
-    elements.deleteGroup.disabled = !canEdit(group) || group.ths_id === "__selfstock__";
-    elements.stockRows.querySelectorAll(".remove-symbol").forEach((button) => {
-      button.disabled = !canEdit(group);
-    });
-  }
-
-  function setBusy(value) {
-    state.busy = value;
-    updateControls();
-    renderGroups();
+  function drawer(open) {
+    $("#sidebar").classList.toggle("open", open);
+    $("#scrim").hidden = !open;
+    $("#show-groups").setAttribute("aria-expanded", String(open));
   }
 
   function renderGroups() {
-    elements.groupList.replaceChildren();
-    elements.groupCount.textContent = `${state.groups.length} 个分组`;
-
-    if (!state.groups.length) {
-      const empty = document.createElement("p");
-      empty.className = "panel-count";
-      empty.textContent = "暂无分组，请先刷新同花顺数据。";
-      elements.groupList.append(empty);
-      return;
-    }
-
-    for (const group of state.groups) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "group-button";
-      button.dataset.groupId = group.id;
+    const nav = $("#group-list");
+    nav.replaceChildren();
+    $("#group-count").textContent = state.groups.length;
+    for (const item of state.groups) {
+      const button = el("button", "group-button");
+      const own = item.ths_id === "__selfstock__";
+      button.dataset.groupId = item.id;
       button.disabled = state.busy;
-      button.setAttribute("aria-current", String(group.id === state.selectedGroupId));
-
-      const nameCell = document.createElement("span");
-      nameCell.className = "group-name-cell";
-      const name = document.createElement("span");
-      name.className = "group-name";
-      name.textContent = group.name;
-      const badges = document.createElement("span");
-      badges.className = "group-badges";
-      if (group.kind === "review") {
-        const badge = document.createElement("span");
-        badge.className = "group-badge";
-        badge.dataset.kind = "review";
-        badge.textContent = "复盘副本";
-        badges.append(badge);
-      } else if (group.readonly) {
-        const badge = document.createElement("span");
-        badge.className = "group-badge";
-        badge.textContent = "只读";
-        badges.append(badge);
-      }
-      nameCell.append(name, badges);
-
-      const count = document.createElement("span");
-      count.className = "group-count";
-      count.textContent = String(group.symbols.length);
-
-      button.append(nameCell, count);
+      button.title = item.name + (item.readonly ? " · 只读" : "");
+      button.setAttribute("aria-current", String(item.id === state.id));
+      button.append(draw(el("span", own ? "star" : ""), own ? "star" : "folder", 16),
+        el("span", "group-name", item.name), el("span", "group-count", item.symbols.length));
       button.addEventListener("click", () => {
-        state.selectedGroupId = group.id;
-        renderGroups();
-        renderStocks();
+        if (state.busy) return;
+        drawer(false);
+        if (item.id !== state.id) select(item.id);
       });
-      elements.groupList.append(button);
+      nav.append(button);
     }
   }
 
-  function splitSymbol(symbol) {
-    const index = symbol.lastIndexOf(".");
-    return {
-      code: index > 0 ? symbol.slice(0, index) : symbol,
-      market: index > 0 ? symbol.slice(index + 1) : "",
-    };
+  function controls() {
+    const g = group();
+    const writable = canEdit(g);
+    const cloud = !state.busy && cloudReady();
+    $("#refresh-button").disabled = state.busy || state.syncing || !state.status.configured;
+    $("#new-group").disabled = !cloud;
+    $("#save-group").disabled = !cloud;
+    $("#show-add").disabled = !writable;
+    $("#confirm-add").disabled = !writable;
+    $("#copy-group").disabled = !cloud || !g;
+    $("#delete-group").hidden = !g || g.readonly || g.ths_id === "__selfstock__";
+    $("#delete-group").disabled = !writable || $("#delete-group").hidden;
+    $("#more-toggle").disabled = !cloud || !g;
+    $("#group-kind").textContent = !g ? "" : editable(g) ? "同花顺 · 编辑立即同步" : "同花顺 · 只读";
+    $("#stock-symbols").disabled = !writable;
+    $("#stock-search").disabled = state.busy;
+    $("#group-name").disabled = state.busy;
+    $("#batch-copy").disabled = !cloud;
+    $("#batch-move").disabled = !writable;
+    $("#batch-remove").disabled = !writable;
+    $("#select-all").disabled = state.busy;
+    for (const selector of [".remove-symbol", ".replace-symbol"]) {
+      $("#stock-rows").querySelectorAll(selector).forEach(b => b.disabled = !writable);
+    }
+    all("tbody input").forEach(b => b.disabled = state.busy);
   }
 
-  function renderStocks() {
-    const group = selectedGroup();
-    elements.currentGroupName.textContent = group ? group.name : "请选择分组";
-    elements.stockSummary.textContent = group ? `${group.symbols.length} 只股票` : "0 只股票";
-    elements.copyGroup.hidden = !group;
-    elements.renameGroup.hidden = !group || group.kind !== "review";
-    elements.deleteGroup.hidden = !group || group.readonly || group.ths_id === "__selfstock__";
-    elements.deleteGroup.textContent = group?.kind === "review" ? "删除复盘副本" : "删除分组";
-    updateControls();
-    elements.stockRows.replaceChildren();
-
-    if (!group) {
-      elements.emptyState.hidden = false;
-      elements.emptyState.querySelector(".empty-title").textContent = "先选择一个分组";
-      elements.emptyState.querySelector("p:last-child").textContent = "点击“从同花顺刷新”加载云端自选。";
-      return;
-    }
-
-    const query = elements.stockSearch.value.trim().toLowerCase();
-    const symbols = group.symbols.filter((symbol) => symbol.toLowerCase().includes(query));
-
-    if (!symbols.length) {
-      elements.emptyState.hidden = false;
-      elements.emptyState.querySelector(".empty-title").textContent = query ? "没有匹配的股票" : "还没有股票";
-      elements.emptyState.querySelector("p:last-child").textContent = query
-        ? "换一个代码或市场关键词试试。"
-        : group.kind === "review"
-          ? "复盘副本只保存到本机，可自由添加股票。"
-          : "在上方输入代码添加，修改会立即保存到同花顺。";
-      return;
-    }
-
-    elements.emptyState.hidden = true;
-    for (const symbol of symbols) {
-      const { code: symbolCode, market: symbolMarket } = splitSymbol(symbol);
-      const row = document.createElement("tr");
-      const codeCell = document.createElement("td");
-      const code = document.createElement("span");
-      code.className = "symbol-code";
-      code.textContent = symbolCode;
-      codeCell.append(code);
-
-      const marketCell = document.createElement("td");
-      const market = document.createElement("span");
-      market.className = "market-tag";
-      market.textContent = symbolMarket;
-      marketCell.append(market);
-
-      const actionCell = document.createElement("td");
-      actionCell.className = "align-right";
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "remove-symbol";
-      remove.textContent = "移除";
-      remove.disabled = !canEdit(group);
-      remove.addEventListener("click", () => removeSymbol(group.id, symbol));
-      actionCell.append(remove);
-
-      row.append(codeCell, marketCell, actionCell);
-      elements.stockRows.append(row);
-    }
-  }
-
-  function renderLoadingRows() {
-    elements.stockRows.replaceChildren();
-    for (let index = 0; index < 4; index += 1) {
-      const row = document.createElement("tr");
-      row.className = "loading-row";
-      for (let cellIndex = 0; cellIndex < 3; cellIndex += 1) {
-        const cell = document.createElement("td");
-        const skeleton = document.createElement("span");
-        skeleton.className = "skeleton";
-        cell.append(skeleton);
-        row.append(cell);
-      }
-      elements.stockRows.append(row);
-    }
-    elements.emptyState.hidden = true;
-  }
-
-  function applyData(data) {
-    state.groups = data.groups;
+  function apply(data, id = state.id) {
+    state.groups = data.groups.filter(g => g.ths_id);
     state.status = data.status;
-    if (!state.groups.some((group) => group.id === state.selectedGroupId)) {
-      state.selectedGroupId = state.groups[0] ? state.groups[0].id : null;
-    }
     renderStatus();
+    select(state.groups.find(g => g.id === id)?.id || state.groups[0]?.id);
+  }
+
+  function select(id) {
+    if (id !== state.id) {
+      state.sort = "";
+      state.direction = 0;
+    }
+    state.id = id;
+    if (id) window.localStorage.setItem("omg-ths-group", id);
+    $("#stock-search").value = "";
+    $("#stock-symbols").value = "";
+    state.selected.clear();
+    state.replacing = null;
+    state.basket.clear();
+    $(".table-wrap").scrollTop = 0;
     renderGroups();
+    renderStocks();
+    controls();
+    loadQuotes();
+  }
+
+  async function mutate(action) {
+    if (state.busy) return;
+    state.busy = true;
+    controls();
+    renderGroups();
+    try {
+      await action();
+    } catch (error) {
+      if (error.status) state.status = error.status;
+      renderStatus();
+      toast(error.message, "error");
+    } finally {
+      state.busy = false;
+      controls();
+      renderGroups();
+    }
+  }
+
+  let requestNo = 0;
+  async function loadQuotes() {
+    const request = ++requestNo;
+    $("#reload-quotes").setAttribute("aria-busy", "true");
+    $("#quote-time").textContent = "正在更新行情…";
+    const symbols = [...indexes, ...(group()?.symbols || [])];
+    const rows = await api("/api/quotes?group=" + encodeURIComponent(state.id || "")).catch(() => ({}));
+    if (request !== requestNo) return;
+    $("#reload-quotes").removeAttribute("aria-busy");
+    for (const symbol of symbols) {
+      const row = rows[symbol];
+      if (row?.name && !state.catalog[symbol]) state.catalog[symbol] = [row.name, ""];
+      if (row) state.quotes[symbol] = row;
+      else delete state.quotes[symbol];
+    }
+    const header = $("#indexes");
+    header.replaceChildren();
+    indexes.forEach((symbol, i) => {
+      const q = rows[symbol];
+      const box = el("div", "market-index", ["上证指数", "深证成指", "创业板指"][i]);
+      box.title = when(q?.as_of);
+      box.append(el("b", tone(q?.pct), fmt(q?.price)), el("span", tone(q?.pct), pct(q?.pct)));
+      header.append(box);
+    });
+    const members = group()?.symbols || [];
+    const times = members.map(s => rows[s]?.as_of).filter(Boolean).sort();
+    const missing = members.filter(s => rows[s]?.price == null).length;
+    const stamp = times.length ? when(times.at(-1)) : "暂无报价";
+    $("#quote-time").textContent = "腾讯报价 · 新浪分时 · " + stamp + (missing ? " · " + missing + " 只缺数据" : "");
+    $("#quote-time").title = "本组最新报价时间，点股票名称查看各自时点";
     renderStocks();
   }
 
-  async function refreshAll() {
-    const [status, groupsData] = await Promise.all([
-      api("/api/status"),
-      api("/api/groups"),
-    ]);
-    applyData({ groups: groupsData.groups, status });
+  function matches(symbol, query) {
+    const [name, short] = state.catalog[symbol] || [];
+    return [symbol, name, short, stockName(symbol)].some(s => s?.toUpperCase().includes(query));
   }
 
-  async function refresh() {
-    if (state.busy) return;
-    setBusy(true);
-    elements.refreshButton.setAttribute("aria-busy", "true");
-    elements.refreshTitle.textContent = "正在刷新…";
-    try {
-      const data = await api("/api/refresh", { method: "POST" });
-      applyData(data);
-      toast("已从同花顺刷新");
-    } catch (error) {
-      handleError(error);
-    } finally {
-      elements.refreshButton.removeAttribute("aria-busy");
-      elements.refreshTitle.textContent = "从同花顺刷新";
-      setBusy(false);
+  function visibleSymbols() {
+    const query = $("#stock-search").value.trim().toUpperCase();
+    const list = (group()?.symbols || []).filter(s => !query || matches(s, query));
+    if (!state.sort) return list;
+    const value = s => state.sort === "name" ? stockName(s) : state.sort === "code" ? s : state.quotes[s]?.[state.sort];
+    return list.sort((a, b) => {
+      const x = value(a), y = value(b);
+      if (x == null || y == null) return Number(x == null) - Number(y == null);
+      return state.direction * (typeof x === "string" ? x.localeCompare(y, "zh-CN") : x - y);
+    });
+  }
+
+  function renderBreadth(list) {
+    const values = list.map(s => state.quotes[s]?.pct).filter(Number.isFinite);
+    const box = $("#breadth");
+    box.replaceChildren();
+    if (!values.length) return;
+    const bar = el("div", "breadth-bar");
+    const labels = el("div", "breadth-label");
+    for (const [direction, text, cls] of [[1, "涨", "up"], [0, "平", "missing"], [-1, "跌", "down"]]) {
+      const n = values.filter(x => Math.sign(x) === direction).length;
+      labels.append(el("span", cls, text + " " + n));
+      if (n) {
+        const portion = el("i", cls);
+        portion.style.flexGrow = n;
+        bar.append(portion);
+      }
     }
+    box.append(bar, labels);
+    box.title = "本组有涨跌幅数据的 " + countLabel(values.length);
   }
 
-  async function addGroup(event) {
-    event.preventDefault();
-    if (!canEditCloud()) return;
-    const name = elements.groupName.value.trim();
-    if (!name) return;
-    setBusy(true);
-    try {
-      const data = await api("/api/groups", {
-        method: "POST",
-        body: JSON.stringify({ name }),
-      });
-      applyData(data);
-      state.selectedGroupId = state.groups.find((group) => group.name === name)?.id || state.selectedGroupId;
-      elements.groupName.value = "";
-      renderGroups();
-      renderStocks();
-      toast(`已添加分组 ${name} 并保存到同花顺`);
-    } catch (error) {
-      handleError(error);
-    } finally {
-      setBusy(false);
+  const intraday = new Map();
+  function minutePrices(symbol, q) {
+    const stamp = q.as_of.slice(0, 16);
+    if (intraday.get(symbol)?.stamp !== stamp) {
+      const data = api("/api/intraday?symbol=" + encodeURIComponent(symbol)).catch(() => null);
+      intraday.set(symbol, {stamp, data});
     }
+    return intraday.get(symbol).data;
   }
 
-  async function deleteGroup() {
-    const group = selectedGroup();
-    if (!canEdit(group) || group.ths_id === "__selfstock__") return;
-    const message = group.kind === "review"
-      ? `删除复盘副本“${group.name}”？不会影响同花顺。`
-      : `删除分组“${group.name}”？该操作会立即在同花顺生效。`;
-    if (!window.confirm(message)) return;
-    setBusy(true);
-    try {
-      const data = await api(`/api/groups/${encodeURIComponent(group.id)}`, { method: "DELETE" });
-      applyData(data);
-      toast(group.kind === "review" ? `已删除复盘副本 ${group.name}` : `已删除分组 ${group.name}`);
-    } catch (error) {
-      handleError(error);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function copyGroup() {
-    const group = selectedGroup();
-    if (!group || state.busy) return;
-    setBusy(true);
-    try {
-      const data = await api(`/api/groups/${encodeURIComponent(group.id)}/copy`, { method: "POST" });
-      applyData(data);
-      state.selectedGroupId = state.groups.filter((item) => item.source_name === group.name && item.kind === "review").at(-1)?.id || state.selectedGroupId;
-      renderGroups();
-      renderStocks();
-      toast(`已创建复盘副本 ${group.name}`);
-    } catch (error) {
-      handleError(error);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function renameGroup() {
-    const group = selectedGroup();
-    if (!group || state.busy || group.kind !== "review") return;
-    const name = window.prompt("复盘副本名称", group.name);
-    if (!name || !name.trim() || name.trim() === group.name) return;
-    setBusy(true);
-    try {
-      const data = await api(`/api/groups/${encodeURIComponent(group.id)}/rename`, {
-        method: "POST",
-        body: JSON.stringify({ name: name.trim() }),
-      });
-      applyData(data);
-      toast("已重命名复盘副本");
-    } catch (error) {
-      handleError(error);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function addSymbols(event) {
-    event.preventDefault();
-    const group = selectedGroup();
-    if (!group) {
-      toast("请先选择分组", "error");
+  async function plot(target, symbol, large = false) {
+    const q = state.quotes[symbol];
+    target.textContent = large ? "加载分时…" : "—";
+    const series = q?.as_of && q.price > 0 ? await minutePrices(symbol, q) : null;
+    if (!target.isConnected) return;
+    if (!series?.points.length || series.date !== q.as_of.slice(0, 10)) {
+      target.textContent = large ? "暂无当日分时" : "—";
       return;
     }
-    if (!canEdit(group)) return;
-    const symbols = elements.stockSymbols.value
-      .split(/[\s,，]+/)
-      .map((symbol) => symbol.trim())
-      .filter(Boolean);
-    if (!symbols.length) return;
-    setBusy(true);
-    try {
-      const data = await api(`/api/groups/${encodeURIComponent(group.id)}/symbols`, {
-        method: "POST",
-        body: JSON.stringify({ symbols }),
-      });
-      applyData(data);
-      elements.stockSymbols.value = "";
-      const added = data.added_count;
-      if (!added) {
-        toast("未确认到新增股票");
+    const w = large ? 370 : 112, h = large ? 120 : 30;
+    const previous = q.previous_close > 0 ? q.previous_close : null;
+    const prices = series.points.map(([, price]) => price);
+    if (previous != null) prices.push(previous);
+    const min = Math.min(...prices), max = Math.max(...prices);
+    const x = minute => (3 + minute / 240 * (w - 6)).toFixed(1);
+    const y = price => min === max ? h / 2 : (3 + (max - price) / (max - min) * (h - 6)).toFixed(1);
+    const line = series.points.map(([minute, price]) => x(minute) + "," + y(price)).join(" ");
+    const [last, price] = series.points.at(-1);
+    const area = x(series.points[0][0]) + "," + h + " " + line + " " + x(last) + "," + h;
+    const baseline = previous == null ? "" :
+      '<path d="M0 ' + y(previous) + 'H' + w + '" stroke="var(--muted)" stroke-dasharray="3 3" opacity=".6"/>';
+    target.innerHTML = '<svg class="spark ' + tone(q.pct) + '" viewBox="0 0 ' + w + ' ' + h + '" aria-hidden="true">' +
+      baseline + '<polygon points="' + area + '" fill="currentColor" opacity=".09"/>' +
+      '<polyline points="' + line + '" fill="none" stroke="currentColor" stroke-width="' + (large ? 1.6 : 1.15) +
+      '" stroke-linejoin="round"/><circle cx="' + x(last) + '" cy="' + y(price) + '" r="' + (large ? 2.6 : 1.7) + '" fill="currentColor"/></svg>';
+    if (large) {
+      const axis = el("div", "time-axis");
+      axis.append(el("span", "", "09:30"), el("span", "", "11:30 / 13:00"), el("span", "", "15:00"));
+      target.append(axis);
+    }
+  }
+
+  const visibleCharts = new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      visibleCharts.unobserve(target);
+      plot(target, target.dataset.symbol);
+    }
+  }, {root: $(".table-wrap")});
+
+  function chartCell(symbol, q) {
+    const cell = el("td", "range-col", "—");
+    if (q.as_of && q.price > 0) {
+      const button = el("button", "spark-link", "—");
+      button.title = "查看" + label(symbol) + "分时 · 虚线为昨收";
+      button.setAttribute("aria-label", button.title);
+      button.dataset.symbol = symbol;
+      button.addEventListener("click", () => quoteDetails(symbol));
+      cell.replaceChildren(button);
+      visibleCharts.observe(button);
+    }
+    return cell;
+  }
+
+  function selection() {
+    const n = state.selected.size;
+    $("#selection").hidden = !n;
+    $("#selection-count").textContent = "已选 " + n + " 只";
+    const visible = $("#stock-rows").children.length;
+    $("#select-all").checked = n > 0 && n === visible;
+    $("#select-all").indeterminate = n > 0 && n < visible;
+  }
+
+  function rowFor(symbol) {
+    const q = state.quotes[symbol] || {};
+    const cls = tone(q.pct), precision = digits(symbol);
+    const chosen = state.selected.has(symbol);
+    const row = el("tr", chosen ? "selected" : "");
+    const checkCell = el("td", "check-col");
+    const check = el("input");
+    check.type = "checkbox";
+    check.checked = chosen;
+    check.disabled = state.busy;
+    check.setAttribute("aria-label", "选择 " + label(symbol) + " " + code(symbol));
+    check.addEventListener("change", () => {
+      if (check.checked) state.selected.add(symbol);
+      else state.selected.delete(symbol);
+      row.classList.toggle("selected", check.checked);
+      selection();
+    });
+    checkCell.append(check);
+
+    const identity = el("td", "identity");
+    const button = el("button", "name-link", label(symbol));
+    button.title = label(symbol) + " · " + displayCode(symbol) + " · " + when(q.as_of);
+    button.append(el("small", "", displayCode(symbol)));
+    button.addEventListener("click", () => quoteDetails(symbol));
+    identity.append(button);
+    const codeCell = el("td", "code-col");
+    codeCell.append(el("span", "exchange", exchange(symbol)), el("span", "", code(symbol)));
+    const actionCell = el("td", "remove-col");
+    const replace = draw(el("button", "replace-symbol"), "edit", 14);
+    replace.title = "替换 " + label(symbol);
+    replace.setAttribute("aria-label", replace.title);
+    replace.disabled = !canEdit(group());
+    replace.addEventListener("click", () => showAdd(symbol));
+    const remove = draw(el("button", "remove-symbol"), "remove", 15);
+    remove.title = "移除 " + label(symbol);
+    remove.setAttribute("aria-label", remove.title);
+    remove.disabled = !canEdit(group());
+    remove.addEventListener("click", () => removeSymbols([symbol]));
+    actionCell.append(replace, remove);
+    row.append(checkCell, identity, codeCell, el("td", "price " + cls, fmt(q.price, precision)),
+      el("td", "percent " + cls, pct(q.pct)), el("td", "change-col " + cls, signed(q.change, precision)),
+      chartCell(symbol, q), el("td", "amount-col muted-value", amount(q.amount)),
+      el("td", "turn-col muted-value", q.turnover == null ? "—" : fmt(q.turnover) + "%"), actionCell);
+    return row;
+  }
+
+  function renderStocks() {
+    const g = group();
+    const symbols = g?.symbols || [];
+    const visible = visibleSymbols();
+    $("#current-group-name").textContent = g?.name || "自选股";
+    $("#current-group-name").title = g?.name || "";
+    $("#stock-summary").textContent = (visible.length === symbols.length ? "" : visible.length + " / ") + countLabel(symbols.length);
+    renderBreadth(symbols);
+    for (const b of all("[data-sort]")) {
+      if (state.sort === b.dataset.sort) b.parentElement.setAttribute("aria-sort", state.direction === 1 ? "ascending" : "descending");
+      else b.parentElement.removeAttribute("aria-sort");
+    }
+    visibleCharts.disconnect();
+    $("#stock-rows").replaceChildren(...visible.map(rowFor));
+    selection();
+    $("#empty-state").hidden = visible.length > 0;
+    if (!visible.length) {
+      $("#empty-state .empty-title").textContent = !g ? "暂无分组" : symbols.length ? "没有匹配的股票" : "分组里还没有股票";
+      $("#empty-state p").textContent = !g ? "同步自选后可查看同花顺分组" :
+        symbols.length ? "换个代码、名称或拼音首字母试试" : "点击添加股票，支持批量粘贴";
+    }
+  }
+
+  function detailRow(name, value, cls) {
+    const line = el("div", "panel-row");
+    line.append(el("span", "", name), el("b", cls, value));
+    return line;
+  }
+
+  function quoteDetails(symbol) {
+    const q = state.quotes[symbol] || {};
+    const price = v => fmt(v, digits(symbol));
+    $("#quote-title").textContent = label(symbol) + " · " + displayCode(symbol);
+    const chart = el("div");
+    $("#quote-chart").replaceChildren(chart);
+    plot(chart, symbol, true);
+    $("#detail-replace").hidden = $("#detail-remove").hidden = !canEdit(group());
+    $("#detail-replace").onclick = () => {
+      $("#quote-dialog").close();
+      showAdd(symbol);
+    };
+    $("#detail-remove").onclick = () => {
+      $("#quote-dialog").close();
+      removeSymbols([symbol]);
+    };
+    $("#quote-detail").replaceChildren(
+      detailRow("最新价", price(q.price) + "　" + pct(q.pct), tone(q.pct)),
+      detailRow("昨收 / 今开", price(q.previous_close) + " / " + price(q.open)),
+      detailRow("最高 / 最低", price(q.high) + " / " + price(q.low)),
+      detailRow("成交额", amount(q.amount)), detailRow("换手率", q.turnover == null ? "—" : fmt(q.turnover) + "%"),
+      detailRow("腾讯报价", when(q.as_of)));
+    $("#quote-dialog").showModal();
+  }
+
+  const terms = () => $("#stock-symbols").value.trim().toUpperCase().split(/[\s,，、;；]+/).filter(Boolean);
+
+  function resolve(query) {
+    if (/\.(SH|SZ)$/.test(query)) {
+      const etf = query + "ETF";
+      if (state.catalog[etf] || group()?.symbols.includes(etf)) return etf;
+    }
+    if (/^[A-Z0-9_-]{1,20}\.[A-Z]{2,8}$/.test(query)) return query;
+    const exact = Object.keys(state.catalog).filter(s => code(s) === query || stockName(s).toUpperCase() === query || state.catalog[s][1] === query);
+    return exact.length === 1 ? exact[0] : null;
+  }
+
+  function toggleBasket(symbol) {
+    if (state.basket.has(symbol)) state.basket.delete(symbol);
+    else {
+      if (state.replacing) state.basket.clear();
+      state.basket.add(symbol);
+    }
+    $("#stock-symbols").value = "";
+    candidates();
+    $("#stock-symbols").focus();
+  }
+
+  function candidates() {
+    const g = group();
+    if (!g) return;
+    const queries = terms();
+    const query = queries[0];
+    const box = $("#candidates");
+    const basket = $("#basket");
+    box.replaceChildren();
+    basket.replaceChildren();
+    const help = $("#add-help");
+    help.textContent = state.replacing
+      ? "将同步到同花顺，确认新股票添加成功后再移除原股票"
+      : "支持粘贴多只代码，用空格或逗号分隔";
+    let symbols = [];
+    if (queries.length > 1) {
+      const resolved = queries.map(resolve);
+      symbols = [...new Set(resolved.filter(Boolean))];
+      if (resolved.includes(null)) help.textContent = "未识别或存在同码，请补全市场后缀或分开搜索";
+    } else if (query) {
+      const found = Object.keys(state.catalog).filter(s => matches(s, query));
+      const exact = resolve(query);
+      if (exact) found.unshift(exact);
+      symbols = [...new Set(found)].slice(0, 30);
+      if (!symbols.length) help.textContent = "没有匹配的标的，可输入完整代码，如 600519.SH";
+    }
+    for (const symbol of symbols) {
+      const exists = g.symbols.includes(symbol);
+      const picked = state.basket.has(symbol);
+      const item = el("button", "candidate" + (picked ? " picked" : ""));
+      item.type = "button";
+      item.append(el("span", "truncate", label(symbol)), el("span", "", displayCode(symbol)));
+      item.append(exists ? el("span", "", "已在组内") : draw(el("span"), picked ? "check" : "plus", 16));
+      item.disabled = exists;
+      item.addEventListener("click", () => toggleBasket(symbol));
+      box.append(item);
+    }
+    for (const s of state.basket) {
+      const chip = el("button", "", stockName(s) || displayCode(s));
+      chip.type = "button";
+      chip.append(draw(el("span"), "close", 12));
+      chip.addEventListener("click", () => toggleBasket(s));
+      basket.append(chip);
+    }
+    $("#confirm-add").textContent = state.replacing ? "确认替换" : state.basket.size ? "添加已选 " + countLabel(state.basket.size) : "确认添加";
+  }
+
+  let etfsLoaded = false;
+  function showAdd(old = null) {
+    if (!canEdit(group())) return;
+    state.replacing = old;
+    $("#add-title").textContent = old
+      ? "替换「" + group().name + "」中的 " + label(old) + " " + code(old)
+      : "添加到同花顺「" + group().name + "」";
+    $("#stock-symbols").value = "";
+    state.basket.clear();
+    candidates();
+    $("#add-dialog").showModal();
+    if (!etfsLoaded) {
+      api("/api/etfs").then(items => {
+        etfsLoaded = Object.keys(items).length > 0;
+        Object.assign(state.catalog, items);
+        if ($("#add-dialog").open) candidates();
+        renderStocks();
+      }).catch(() => toast("ETF 目录未更新，仍可输入完整代码", "error"));
+    }
+  }
+
+  function addSymbols(event) {
+    event.preventDefault();
+    const g = group();
+    if (!canEdit(g)) return;
+    const symbols = [...new Set([...state.basket, ...terms().map(resolve)])];
+    if (!symbols.length || symbols.includes(null)) {
+      $("#add-help").textContent = "请选择搜索结果，或输入带市场后缀的代码";
+      return;
+    }
+    const old = state.replacing;
+    if (old) {
+      const next = symbols[0];
+      if (symbols.length !== 1 || g.symbols.includes(next)) {
+        $("#add-help").textContent = "请选择一只尚未加入本组的股票";
         return;
       }
-      const suffix = group.kind === "review" ? "" : "并保存到同花顺";
-      toast(`已添加 ${added} 只股票${suffix}`);
-    } catch (error) {
-      handleError(error);
-    } finally {
-      setBusy(false);
+      const describe = s => label(s) + " " + displayCode(s);
+      const target = "同花顺「" + g.name + "」";
+      if (!window.confirm("将" + target + "中的 " + describe(old) + " 替换为 " + describe(next) + "？")) return;
     }
+    $("#add-dialog").close();
+    return mutate(async () => {
+      if (old) {
+        apply(await api(groupPath(g, "/symbols"), "PATCH", {old, new: symbols[0]}));
+        toast("已将 " + displayCode(old) + " 替换为 " + displayCode(symbols[0]));
+        return;
+      }
+      const data = await api(groupPath(g, "/symbols"), "POST", {symbols});
+      apply(data);
+      toast(data.added_count ? "已添加 " + data.added_count + " 只股票并保存到同花顺" : "未确认到新增股票");
+    });
   }
 
-  async function removeSymbol(groupId, symbol) {
-    const group = state.groups.find((item) => item.id === groupId);
-    if (!canEdit(group)) return;
-    setBusy(true);
+  function removeSymbols(symbols) {
+    const g = group();
+    if (!canEdit(g) || !symbols.length) return;
+    const target = symbols.length === 1 ? label(symbols[0]) + " " + displayCode(symbols[0]) : countLabel(symbols.length) + "股票";
+    if (!window.confirm("从「" + g.name + "」移除 " + target + "？\n此操作会立即同步到同花顺。")) return;
+    return mutate(async () => {
+      if (await removeFromCloud(g, symbols)) toast("已从「" + g.name + "」移除 " + countLabel(symbols.length));
+    });
+  }
+
+  async function removeFromCloud(g, symbols) {
+    apply(await api(groupPath(g, "/symbols"), "DELETE", {symbols}));
+    const saved = state.groups.find(item => item.id === g.id);
+    if (saved && symbols.every(s => !saved.symbols.includes(s))) return true;
+    toast("同花顺未确认全部移除，请同步后核对", "error");
+    return false;
+  }
+
+  function newGroup(copy) {
+    if (state.busy || !cloudReady()) return;
+    const from = copy ? group() : null;
+    $("#group-form").dataset.sourceId = from?.id || "";
+    $("#group-title").textContent = from ? "复制到新云端分组" : "新建云端分组";
+    $("#group-hint").textContent = from
+      ? "在同花顺新建分组，复制「" + from.name + "」中的 " + countLabel(from.symbols.length) + "股票。原分组保持不变。"
+      : "新分组会同步到同花顺";
+    $("#save-group").textContent = from ? "创建并复制" : "创建";
+    $("#group-name").value = "";
+    $("#group-dialog").showModal();
+  }
+
+  function saveGroup(event) {
+    event.preventDefault();
+    const sourceId = $("#group-form").dataset.sourceId;
+    const name = $("#group-name").value.trim();
+    if (!name || state.busy || !cloudReady()) return;
+    $("#group-dialog").close();
+    return mutate(async () => {
+      const data = await api("/api/groups", "POST", {name});
+      const target = data.groups.find(g => g.name === name && !state.groups.some(old => old.id === g.id));
+      apply(data, target?.id);
+      drawer(false);
+      if (!target) return toast("同花顺未返回新分组，请同步自选后核对", "error");
+      if (sourceId) {
+        const source = data.groups.find(g => g.id === sourceId);
+        if (!source || !editable(target)) {
+          return toast("已建组，无法确认来源或目标，未复制股票", "error");
+        }
+        if (source.symbols.length) {
+          await transferSymbols(target, source.symbols);
+          return;
+        }
+      }
+      toast("已在同花顺创建「" + name + "」");
+    });
+  }
+
+  function deleteGroup() {
+    const g = group();
+    if (!canEdit(g) || g.ths_id === "__selfstock__") return;
+    if (!window.confirm("从同花顺删除「" + g.name + "」？其他设备也将同步删除该分组。")) return;
+    return mutate(async () => {
+      apply(await api(groupPath(g), "DELETE"));
+      if (state.groups.some(item => item.id === g.id)) return toast("同花顺未确认删除，请同步后核对", "error");
+      toast("已删除「" + g.name + "」");
+    });
+  }
+
+  function transfer(move) {
+    const options = state.groups.filter(g => g.id !== state.id && editable(g));
+    if (!options.length) return toast("没有其他可编辑的分组", "error");
+    const selectBox = $("#destination");
+    selectBox.replaceChildren();
+    for (const g of options) {
+      const option = el("option", "", g.name);
+      option.value = g.id;
+      selectBox.append(option);
+    }
+    $("#transfer-form").dataset.move = move ? "1" : "";
+    $("#transfer-title").textContent = (move ? "移动 " : "复制 ") + countLabel(state.selected.size) + "到其他分组";
+    $("#transfer-hint").textContent = "云端分组的修改立即同步到同花顺。" + (move ? "目标组确认包含全部标的后，将从「" + group().name + "」移除。" : "");
+    $("#transfer-dialog").showModal();
+  }
+
+  function submitTransfer(event) {
+    event.preventDefault();
+    const target = state.groups.find(g => g.id === $("#destination").value);
+    const from = group();
+    const move = $("#transfer-form").dataset.move;
+    if (!canEdit(target) || target === from || (move && !canEdit(from))) return;
+    const symbols = [...state.selected];
+    if (!symbols.length) return;
+    $("#transfer-dialog").close();
+    return mutate(() => transferSymbols(target, symbols, move ? from : null));
+  }
+
+  async function transferSymbols(target, symbols, from) {
+    const added = await api(groupPath(target, "/symbols"), "POST", {symbols});
+    // 全部重复时接口只返回缓存，不能凭缓存确认复制成功或移除来源组的股票。
+    const result = added.added_count === 0 ? await api("/api/refresh", "POST") : added;
+    const saved = result.groups.find(g => g.id === target.id);
+    apply(result);
+    if (!symbols.every(s => saved?.symbols.includes(s))) {
+      toast("目标组未确认全部标的，来源组已保留", "error");
+      return;
+    }
+    if (from && !await removeFromCloud(from, symbols)) return;
+    toast((from ? "已移动到" : "已复制到") + "同花顺「" + target.name + "」");
+  }
+
+  async function refresh(initial = false) {
+    if (state.busy || state.syncing || !state.status.configured) return;
+    state.syncing = true;
+    controls();
+    $("#refresh-button").setAttribute("aria-busy", "true");
+    $("#status-text").textContent = "正在同步自选…";
     try {
-      const data = await api(`/api/groups/${encodeURIComponent(groupId)}/symbols`, {
-        method: "DELETE",
-        body: JSON.stringify({ symbols: [symbol] }),
-      });
-      applyData(data);
-      toast(group?.kind === "review" ? `已从复盘副本移除 ${symbol}` : `已从同花顺移除 ${symbol}`);
+      const data = await api("/api/refresh", "POST");
+      if (initial && JSON.stringify(data.groups) === JSON.stringify(state.groups)) {
+        state.status = data.status;
+      } else {
+        apply(data);
+      }
+      if (!initial) toast("已同步同花顺自选");
     } catch (error) {
-      handleError(error);
+      state.status = {...(error.status || state.status), cache_stale: true};
+      toast(error.message, "error");
     } finally {
-      setBusy(false);
+      state.syncing = false;
+      $("#refresh-button").removeAttribute("aria-busy");
+      renderStatus();
+      controls();
     }
   }
 
-  function initTheme() {
-    const stored = window.localStorage.getItem("omg-ths-theme");
-    const theme = stored || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    document.documentElement.dataset.theme = theme;
-    elements.themeToggle.textContent = theme === "dark" ? "浅色" : "深色";
-  }
-
-  function toggleTheme() {
-    const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-    document.documentElement.dataset.theme = next;
-    window.localStorage.setItem("omg-ths-theme", next);
-    elements.themeToggle.textContent = next === "dark" ? "浅色" : "深色";
+  function setTheme(mode) {
+    document.documentElement.dataset.theme = mode;
+    draw($("#theme-toggle"), mode === "dark" ? "sun" : "moon");
+    $("#theme-toggle").title = mode === "dark" ? "切换浅色模式" : "切换深色模式";
   }
 
   function bindEvents() {
-    elements.groupForm.addEventListener("submit", addGroup);
-    elements.stockForm.addEventListener("submit", addSymbols);
-    elements.copyGroup.addEventListener("click", copyGroup);
-    elements.renameGroup.addEventListener("click", renameGroup);
-    elements.deleteGroup.addEventListener("click", deleteGroup);
-    elements.stockSearch.addEventListener("input", renderStocks);
-    elements.refreshButton.addEventListener("click", refresh);
-    elements.themeToggle.addEventListener("click", toggleTheme);
+    on("#theme-toggle", "click", () => {
+      const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      setTheme(theme);
+      window.localStorage.setItem("omg-ths-theme", theme);
+    });
+    on("#refresh-button", "click", () => refresh());
+    on("#reload-quotes", "click", () => { intraday.clear(); loadQuotes(); });
+    on("#new-group", "click", () => newGroup(false));
+    on("#group-form", "submit", saveGroup);
+    on("#copy-group", "click", () => newGroup(true));
+    on("#delete-group", "click", deleteGroup);
+    on("#more-toggle", "click", () => $("#group-actions").hidden = !$("#group-actions").hidden);
+    on("#show-groups", "click", () => drawer(true));
+    on("#scrim", "click", () => drawer(false));
+    on("#show-add", "click", () => showAdd());
+    on("#stock-symbols", "input", candidates);
+    on("#stock-form", "submit", addSymbols);
+    on("#stock-search", "input", () => {
+      state.selected.clear();
+      $(".table-wrap").scrollTop = 0;
+      renderStocks();
+    });
+    on("#select-all", "change", () => {
+      state.selected = new Set($("#select-all").checked ? visibleSymbols() : []);
+      renderStocks();
+    });
+    on("#clear-selection", "click", () => { state.selected.clear(); renderStocks(); });
+    on("#batch-copy", "click", () => transfer(false));
+    on("#batch-move", "click", () => transfer(true));
+    on("#transfer-form", "submit", submitTransfer);
+    on("#batch-remove", "click", () => removeSymbols([...state.selected]));
+    for (const btn of all("[data-sort]")) {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.sort;
+        const first = key === "name" || key === "code" ? 1 : -1;
+        state.direction = state.sort !== key ? first : state.direction === first ? -first : 0;
+        state.sort = state.direction ? key : "";
+        $(".table-wrap").scrollTop = 0;
+        renderStocks();
+      });
+    }
+    for (const button of all("[data-close]")) {
+      button.addEventListener("click", () => button.closest("dialog").close());
+    }
+    document.addEventListener("click", event => {
+      if (!event.target.closest("#more-toggle")) $("#group-actions").hidden = true;
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") {
+        if ($("#add-dialog").open) $("#add-dialog").close();
+        $("#group-actions").hidden = true;
+        drawer(false);
+      }
+      if (event.key === "/" && !event.target.closest("dialog, input, select")) {
+        event.preventDefault();
+        $("#stock-search").focus();
+      }
+    });
   }
 
   async function init() {
-    initTheme();
+    all("[data-icon]").forEach(node => draw(node, node.dataset.icon, node.dataset.icon === "info" ? 13 : 16));
+    setTheme(window.localStorage.getItem("omg-ths-theme") || "dark");
     bindEvents();
-    setBusy(true);
-    renderLoadingRows();
+    state.busy = true;
+    controls();
     try {
-      await refreshAll();
+      const [status, data] = await Promise.all([api("/api/status"), api("/api/groups")]);
+      apply({groups: status.cache_stale ? [] : data.groups, status});
+      api("/api/catalog").then(items => {
+        Object.assign(state.catalog, items);
+        renderStocks();
+        if ($("#add-dialog").open) candidates();
+      }).catch(() => toast("本地证券目录未载入", "error"));
     } catch (error) {
-      renderStocks();
-      handleError(error);
+      $("#status-text").textContent = "载入失败";
+      toast(error.message, "error");
     } finally {
-      setBusy(false);
+      state.busy = false;
+      controls();
+      renderGroups();
     }
+    if (state.status.configured) await refresh(true);
   }
 
   init();

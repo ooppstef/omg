@@ -95,7 +95,11 @@ def _fetch(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(cookies, dict) or not cookies:
         raise ValueError("缺少有效会话，请在 .env 配置同花顺凭据后重启工作台")
     with _portfolio(cookies) as portfolio:
-        groups = portfolio.get_all_groups(include_self_stocks=True)
+        if payload.get("self_only"):
+            group = portfolio.get_self_stocks(refresh=True)
+            groups = {group.name: group} if group is not None else {}
+        else:
+            groups = portfolio.get_all_groups(include_self_stocks=True)
     return {"groups": _serialize_groups(groups)}
 
 

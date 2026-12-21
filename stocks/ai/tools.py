@@ -284,6 +284,37 @@ def _tool_leaders(args: dict) -> dict:
     return _ok(data)
 
 
+def _review_watchlist() -> dict:
+    """每轮日复盘只读一次名单和行情，供指数摘要与逐票分析共用。"""
+    from stocks import ths_quotes, ths_sync, watch_list
+    from stocks.stock_models import StockCurrentPrice
+
+    symbols = ths_sync.fetch_self_stocks()
+    if symbols is None:
+        return {
+            "watch_source": "my_list.txt · # 自选",
+            "watchlist": watch_list.get_watch_list_current_price(print_result=False) or [],
+        }
+
+    quotes = ths_quotes.quotes(symbols) if symbols else {}
+    stocks, others = [], {}
+    for symbol in symbols:
+        code, _, market = symbol.partition(".")
+        row = quotes.get(symbol, {})
+        if market in ths_quotes.STOCK_PREFIXES:
+            stocks.append(StockCurrentPrice(
+                code, row.get("name") or code, row.get("price"), row.get("pct"),
+                row.get("amount"), row.get("as_of"),
+            ))
+        else:
+            others[symbol] = row or None
+    return {
+        "watch_source": "同花顺 · 我的自选",
+        "watchlist": stocks,
+        "other_instruments": others,
+    }
+
+
 def _tool_list(_args: dict) -> dict:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -308,23 +339,26 @@ def _tool_list(_args: dict) -> dict:
         with ThreadPoolExecutor(max_workers=3) as ex:
             index_results = list(ex.map(fetch_index, indexes))
         try:
-            watch_rows = shared(watch_list.get_watch_list_current_price, print_result=False)
+            if review_data.active():
+                watch = shared(_review_watchlist)
+            else:
+                watch = {"watchlist": watch_list.get_watch_list_current_price(print_result=False) or []}
         except Exception as e:
-            watch_rows = []
             errors.append(f"自选行情: {e}")
+            watch = {"watchlist": []}
     index_rows = []
     for row, error in index_results:
         if row is not None:
             index_rows.append(row)
         elif error:
             errors.append(error)
-    if not index_rows and not watch_rows:
+    if not index_rows and not watch["watchlist"] and not watch.get("watch_source"):
         detail = "；".join(errors)
         return _err(f"主要指数与自选行情均获取失败{f'：{detail}' if detail else ''}")
     source_dates = sorted(
         {
             str(value)[:10]
-            for row in [*index_rows, *(watch_rows or [])]
+            for row in [*index_rows, *watch["watchlist"]]
             if (value := getattr(row, "as_of", None)) is not None
         }
     )
@@ -334,7 +368,7 @@ def _tool_list(_args: dict) -> dict:
             "as_of_dates": source_dates,
             "observed_at": datetime.datetime.now(_TZ).isoformat(timespec="seconds"),
             "indexes": index_rows,
-            "watchlist": watch_rows or [],
+            **watch,
             "errors": errors,
         }
     )
@@ -368,13 +402,18 @@ def _tool_watch_advice(args: dict) -> dict:
     # 默认跳过板面重拉：日复盘应已调 mood/style/rot/hot/crowd/etf，避免双重全量扫描
     skip_board = _bool_arg(args, "skip_board", default=True)
     kwargs = {"skip_board": skip_board}
+    watch = None
     if review_data.active():
+        watch = shared(_review_watchlist)
+        kwargs["watch_rows"] = watch["watchlist"]
         # 与 hot 共享同一榜单，也让同进程内再次复盘命中 15 名的短缓存。
         kwargs["hot_data"] = call("hot", {"top": 15})["data"]
     with _quiet():
         data = watch_advice.analyze(**kwargs)
     if data is None:
         return _err("自选取证失败")
+    if watch is not None:
+        data["watch_source"] = watch["watch_source"]
     # 空自选也返回 ok，由模型在「自选操作建议」写明缺口
     return _ok(data)
 

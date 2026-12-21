@@ -12,7 +12,7 @@ import webbrowser
 from flask import Flask, abort, jsonify, request, send_from_directory
 from werkzeug.serving import make_server
 
-from stocks import ths_sync
+from stocks import ths_quotes, ths_sync
 from stocks.util import load_dotenv
 
 
@@ -121,6 +121,28 @@ def create_app() -> Flask:
     def groups():
         return _ok({"groups": ths_sync.list_groups()})
 
+    @app.get("/api/catalog")
+    def catalog():
+        return _ok(ths_quotes.catalog())
+
+    @app.get("/api/etfs")
+    def etfs():
+        try:
+            return _ok(ths_quotes.etf_catalog())
+        except (OSError, ValueError):
+            return _ok({})
+
+    @app.get("/api/quotes")
+    def quotes():
+        group_id = request.args.get("group")
+        group = next((g for g in ths_sync.list_groups() if g["id"] == group_id), None)
+        symbols = group["symbols"] if group else []
+        return _ok(ths_quotes.quotes([*ths_quotes.INDEXES, *symbols]))
+
+    @app.get("/api/intraday")
+    def intraday():
+        return _ok(ths_quotes.intraday(request.args.get("symbol", "")))
+
     @app.post("/api/groups")
     def add_group():
         name = str(_json_body().get("name") or "").strip()
@@ -130,15 +152,6 @@ def create_app() -> Flask:
     def remove_group(group_id):
         return _groups_response(ths_sync.remove_group(group_id))
 
-    @app.post("/api/groups/<group_id>/copy")
-    def copy_group(group_id):
-        return _groups_response(ths_sync.copy_group(group_id))
-
-    @app.post("/api/groups/<group_id>/rename")
-    def rename_group(group_id):
-        name = str(_json_body().get("name") or "").strip()
-        return _groups_response(ths_sync.rename_group(group_id, name))
-
     @app.post("/api/groups/<group_id>/symbols")
     def add_symbols(group_id):
         groups, count = ths_sync.add_symbols_with_count(group_id, _request_symbols())
@@ -147,6 +160,14 @@ def create_app() -> Flask:
     @app.delete("/api/groups/<group_id>/symbols")
     def remove_symbols(group_id):
         return _groups_response(ths_sync.remove_symbols(group_id, _request_symbols()))
+
+    @app.patch("/api/groups/<group_id>/symbols")
+    def replace_symbol(group_id):
+        body = _json_body()
+        old, new = body.get("old"), body.get("new")
+        if not isinstance(old, str) or not isinstance(new, str):
+            abort(400)
+        return _groups_response(ths_sync.replace_symbol(group_id, old, new))
 
     @app.post("/api/refresh")
     def refresh():

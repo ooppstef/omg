@@ -3,122 +3,131 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light dark">
-    <meta name="description" content="本机管理自选股与分组，编辑立即保存到同花顺账号。">
-    <title>自选工作台</title>
+    <meta name="color-scheme" content="dark light">
+    <title>自选股 · 同花顺工作台</title>
+    <link rel="icon" href="data:,">
     <link rel="stylesheet" href="/styles.css">
     <script src="/app.js" defer></script>
   </head>
   <body>
-    <div class="app-shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true"></span>
-          <div>
-            <p class="brand-kicker">LOCAL WATCHLIST</p>
-            <h1>自选工作台</h1>
+    <header class="topbar">
+      <div class="brand">
+        <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#4977f5"/><path d="M8 15v10m8-16v14m8-18v12" stroke="white" stroke-width="1.6"/><path d="M8 17v5m8-10v8m8-12v6" stroke="white" stroke-width="4.4"/></svg>
+        <h1>自选股</h1>
+      </div>
+      <div id="indexes" aria-label="市场指数"></div>
+      <div class="top-actions">
+        <div id="connection-status" role="status"><span id="status-text">正在载入</span></div>
+        <button type="button" class="button soft" id="refresh-button" title="从同花顺重新拉取分组" aria-label="从同花顺重新拉取分组"><span data-icon="sync"></span><span>同步自选</span></button>
+        <button type="button" class="icon" id="theme-toggle" title="切换主题" aria-label="切换主题"><span data-icon="sun"></span></button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <button class="scrim" id="scrim" aria-label="收起分组" hidden></button>
+      <aside id="sidebar" aria-label="分组">
+        <div class="sidebar-heading">
+          <h2>云端分组 <span id="group-count"></span></h2>
+          <button type="button" class="icon" id="new-group" title="新建云端分组" aria-label="新建云端分组"><span data-icon="plus"></span></button>
+        </div>
+        <nav id="group-list" aria-label="切换分组"></nav>
+      </aside>
+
+      <main>
+        <div class="toolbar">
+          <div class="group-info">
+            <button type="button" class="icon" id="show-groups" title="切换分组" aria-label="切换分组"><span data-icon="menu"></span></button>
+            <h2 id="current-group-name">自选股</h2>
+            <span id="stock-summary"></span>
+            <div id="breadth"></div>
+          </div>
+          <div class="tools">
+            <label class="search-box"><span data-icon="search"></span><input id="stock-search" aria-label="组内搜索" type="search" placeholder="组内搜索" autocomplete="off"><kbd>/</kbd></label>
+            <button type="button" class="button primary" id="show-add" title="添加股票" aria-label="添加股票"><span data-icon="plus"></span><span>添加股票</span></button>
+            <div class="more">
+              <button type="button" class="button" id="more-toggle" title="管理当前分组" aria-label="管理当前分组"><span data-icon="more"></span><span>管理</span></button>
+              <div id="group-actions" class="popover" hidden>
+                <button id="copy-group"><span data-icon="copy"></span>复制到新云端分组</button>
+                <button class="danger" id="delete-group"><span data-icon="trash"></span><span>删除云端分组</span></button>
+              </div>
+            </div>
           </div>
         </div>
-        <div class="topbar-actions">
-          <div class="connection-status" id="connection-status" role="status">
-            <span class="status-dot" aria-hidden="true"></span>
-            <span id="status-text">正在读取配置</span>
-          </div>
-          <button class="icon-button" id="theme-toggle" type="button">
-            主题
-          </button>
+        <div id="notice" role="status" hidden></div>
+        <div class="table-wrap" tabindex="0" aria-label="自选行情">
+          <table>
+            <thead>
+              <tr>
+                <th class="check-col"><input type="checkbox" id="select-all" aria-label="全选当前结果"></th>
+                <th class="identity"><button type="button" data-sort="name">名称<i></i></button></th>
+                <th class="code-col"><button type="button" data-sort="code">代码<i></i></button></th>
+                <th><button type="button" data-sort="price">最新价<i></i></button></th>
+                <th><button type="button" data-sort="pct">涨跌幅<i></i></button></th>
+                <th class="change-col"><button type="button" data-sort="change">涨跌额<i></i></button></th>
+                <th class="range-col" title="新浪分钟行情，虚线为昨收。点击查看大图">分时走势<span data-icon="info"></span></th>
+                <th class="amount-col"><button type="button" data-sort="amount">成交额<i></i></button></th>
+                <th class="turn-col"><button type="button" data-sort="turnover">换手率<i></i></button></th>
+                <th class="remove-col">操作</th>
+              </tr>
+            </thead>
+            <tbody id="stock-rows"></tbody>
+          </table>
+          <div id="empty-state" hidden><span data-icon="search"></span><strong class="empty-title"></strong><p></p></div>
         </div>
-      </header>
-
-      <section class="source-deck" aria-labelledby="source-title">
-        <div class="source-intro">
-          <p class="section-label">数据来源</p>
-          <h2 id="source-title">同花顺云端</h2>
-          <p id="last-refresh">尚未刷新</p>
+        <div id="selection" hidden>
+          <span id="selection-count"></span>
+          <button class="button" id="batch-copy">复制到</button>
+          <button class="button" id="batch-move">移动到</button>
+          <button class="button danger" id="batch-remove">移除</button>
+          <button type="button" class="icon" id="clear-selection" title="取消选择" aria-label="取消选择"><span data-icon="close"></span></button>
         </div>
-        <div class="source-actions">
-          <button class="source-card source-card-refresh" id="refresh-button" type="button">
-            <span class="direction" aria-hidden="true">同花顺 → 本机</span>
-            <span class="source-card-title">从同花顺刷新</span>
-            <span class="source-card-note">云端分组编辑立即保存，这里只重新拉取云端数据</span>
-          </button>
-        </div>
-      </section>
-
-      <section class="workspace" aria-label="自选分组管理">
-        <aside class="group-panel">
-          <div class="panel-heading">
-            <div>
-              <p class="section-label">分组</p>
-              <p class="panel-count" id="group-count">0 个分组</p>
-            </div>
-          </div>
-          <nav class="group-list" id="group-list" aria-label="本地分组"></nav>
-          <form class="inline-form" id="group-form">
-            <label for="group-name">新分组名称</label>
-            <div class="field-row">
-              <input id="group-name" name="name" type="text" maxlength="40" autocomplete="off" required>
-              <button class="button button-secondary" type="submit">添加</button>
-            </div>
-          </form>
-        </aside>
-
-        <main class="stock-panel">
-          <div class="stock-heading">
-            <div>
-              <p class="section-label">当前分组</p>
-              <h2 id="current-group-name">请选择分组</h2>
-              <p class="stock-summary" id="stock-summary">0 只股票</p>
-            </div>
-            <div class="group-header-actions">
-              <button class="text-button" id="copy-group" type="button" hidden>
-                复制为复盘副本
-              </button>
-              <button class="text-button" id="rename-group" type="button" hidden>
-                重命名
-              </button>
-              <button class="text-button danger-text" id="delete-group" type="button" hidden>
-                删除分组
-              </button>
-            </div>
-          </div>
-
-          <div class="stock-toolbar">
-            <label class="search-field" for="stock-search">
-              <span class="sr-only">搜索股票代码</span>
-              <input id="stock-search" type="search" placeholder="搜索代码或市场" autocomplete="off">
-            </label>
-            <form class="add-stock-form" id="stock-form">
-              <label class="sr-only" for="stock-symbols">股票代码，多个用空格分隔</label>
-              <input id="stock-symbols" type="text" placeholder="600519.SH 000001.SZ" autocomplete="off">
-              <button class="button button-primary" type="submit">添加股票</button>
-            </form>
-          </div>
-
-          <div class="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th scope="col">股票代码</th>
-                  <th scope="col">市场</th>
-                  <th scope="col" class="align-right">操作</th>
-                </tr>
-              </thead>
-              <tbody id="stock-rows"></tbody>
-            </table>
-            <div class="empty-state" id="empty-state">
-              <p class="empty-title">还没有股票</p>
-              <p>在上方输入代码添加，或从同花顺拉取现有自选。</p>
-            </div>
-          </div>
-        </main>
-      </section>
-
-      <footer class="app-footer">
-        <p>数据只保存在本机用户目录。账号、密码与 Cookie 从 .env 读取，不会写入页面或 Git。</p>
-      </footer>
+        <footer class="strip">
+          <span id="group-kind"></span>
+          <span id="quote-time" role="status">读取行情中</span>
+          <button type="button" class="icon" id="reload-quotes" title="刷新行情" aria-label="刷新行情"><span data-icon="refresh"></span></button>
+        </footer>
+      </main>
     </div>
 
-    <div class="toast-region" id="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <dialog id="add-dialog">
+      <form id="stock-form">
+        <header><h2 id="add-title">添加股票</h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
+        <label class="search-box large"><span data-icon="search"></span>
+          <input id="stock-symbols" type="search" aria-label="搜索股票或 ETF" placeholder="名称、代码、拼音首字母" autocomplete="off" autofocus>
+        </label>
+        <p class="hint" id="add-help">可粘贴多个代码，用空格或逗号分隔</p>
+        <div id="candidates"></div>
+        <div id="basket"></div>
+        <footer><button type="button" class="button" data-close>取消</button><button class="button primary" id="confirm-add" type="submit">确认添加</button></footer>
+      </form>
+    </dialog>
+
+    <dialog id="group-dialog">
+      <form id="group-form">
+        <header><h2 id="group-title">新建云端分组</h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
+        <input class="input" id="group-name" placeholder="分组名称" aria-label="分组名称" maxlength="40" required autocomplete="off" autofocus>
+        <p class="hint" id="group-hint"></p>
+        <footer><button type="button" class="button" data-close>取消</button><button class="button primary" id="save-group" type="submit">创建</button></footer>
+      </form>
+    </dialog>
+    <dialog id="transfer-dialog">
+      <form id="transfer-form">
+        <header><h2 id="transfer-title">选择分组</h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
+        <select class="input" id="destination" aria-label="目标分组" required></select>
+        <p class="hint" id="transfer-hint"></p>
+        <footer><button type="button" class="button" data-close>取消</button><button class="button primary" id="save-transfer" type="submit">确认</button></footer>
+      </form>
+    </dialog>
+    <dialog id="quote-dialog">
+      <header><h2 id="quote-title"></h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
+      <div id="quote-chart"></div>
+      <div id="quote-detail"></div>
+      <footer>
+        <button type="button" class="button danger" id="detail-remove">移除</button>
+        <button type="button" class="button" id="detail-replace">替换股票</button>
+        <button type="button" class="button" data-close>关闭</button>
+      </footer>
+    </dialog>
+    <div id="toast-region" role="status" aria-live="polite"></div>
   </body>
 </html>

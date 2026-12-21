@@ -1,7 +1,7 @@
 """同花顺自选股与分组核心。
 
-同花顺云端是唯一权威源。本地只保存云端缓存和纯本地复盘副本；
-云端分组编辑立即写入同花顺。写入结果未知或账号变化时，须先刷新。
+分组和股票只在同花顺云端编辑。本机缓存云端回读结果。
+写入结果未知或账号变化时，须先刷新。
 凭据从环境变量读取，仓库根目录 .env 补充未设置的值；登录 Cookie 保存在进程内存中。
 """
 
@@ -23,6 +23,7 @@ from stocks.util import load_dotenv
 
 
 WATCHLIST_VERSION = 5
+SELF_STOCK_ID = "__selfstock__"
 SYMBOL_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,20}\.[A-Za-z]{2,8}$")
 _SESSION_LOCK = threading.Lock()
 _MEMORY_COOKIES: tuple[str, dict[str, str]] | None = None
@@ -48,7 +49,6 @@ def _empty_watchlist() -> dict[str, Any]:
     return {
         "version": WATCHLIST_VERSION,
         "groups": [],
-        "review_groups": [],
         "last_refresh_at": None,
         "cache_stale": False,
     }
@@ -86,28 +86,27 @@ def _save_private_json(path: Path, data: dict[str, Any]) -> None:
 
 def _save_watchlist(
     groups: list[dict[str, Any]],
-    review_groups: list[dict[str, Any]] | None = None,
     last_refresh_at: str | None = None,
     cache_stale: bool = False,
     *,
     account_key: str | None,
 ) -> None:
     path = _watchlist_path()
+    snapshot = {
+        "version": WATCHLIST_VERSION,
+        "account_key": account_key,
+        "groups": groups,
+        "last_refresh_at": last_refresh_at,
+        "cache_stale": cache_stale,
+    }
     try:
         if path.exists():
-            backup = path.with_suffix(path.suffix + ".bak")
-            _save_private_json(backup, _load_json(path, _empty_watchlist()))
-        _save_private_json(
-            path,
-            {
-                "version": WATCHLIST_VERSION,
-                "account_key": account_key,
-                "groups": groups,
-                "review_groups": review_groups or [],
-                "last_refresh_at": last_refresh_at,
-                "cache_stale": cache_stale,
-            },
-        )
+            previous = _load_json(path, _empty_watchlist())
+            _save_private_json(path.with_suffix(path.suffix + ".bak"), previous)
+            # 复盘副本只保留在磁盘，不参与展示或同步。
+            if "review_groups" in previous:
+                snapshot["review_groups"] = previous["review_groups"]
+        _save_private_json(path, snapshot)
     except OSError as exc:
         raise THSSyncError("本地缓存保存失败，请检查磁盘空间和文件权限后刷新") from exc
 
@@ -150,35 +149,6 @@ def _validate_groups(groups: Any, *, source: str) -> list[dict[str, Any]]:
                 "ths_id": str(ths_id) if ths_id else None,
                 "symbols": normalized,
                 "readonly": bool(raw.get("readonly", False)),
-                "kind": "canonical",
-            }
-        )
-    return result
-
-
-def _validate_review_groups(groups: Any) -> list[dict[str, Any]]:
-    if not isinstance(groups, list):
-        raise THSSyncError("本地复盘副本格式无效")
-    result = []
-    for raw in groups:
-        if not isinstance(raw, dict):
-            raise THSSyncError("本地复盘副本格式无效")
-        name = raw.get("name")
-        symbols = raw.get("symbols")
-        if not isinstance(name, str) or not name.strip():
-            raise THSSyncError("复盘副本存在空名称")
-        if not isinstance(symbols, list):
-            raise THSSyncError(f"复盘副本 {name} 的股票列表无效")
-        result.append(
-            {
-                "id": str(raw.get("id") or f"review:{uuid.uuid4().hex}"),
-                "name": name.strip(),
-                "ths_id": None,
-                "symbols": _dedupe(_normalize_symbol(str(symbol)) for symbol in symbols),
-                "readonly": False,
-                "kind": "review",
-                "source_name": str(raw.get("source_name") or ""),
-                "created_at": str(raw.get("created_at") or ""),
             }
         )
     return result
@@ -186,7 +156,6 @@ def _validate_review_groups(groups: Any) -> list[dict[str, Any]]:
 
 def _load_watchlist() -> dict[str, Any]:
     data = _load_json(_watchlist_path(), _empty_watchlist())
-    review_groups = _validate_review_groups(data.get("review_groups", []))
     groups = data.get("groups", [])
     source = "本地"
     last_refresh_at = data.get("last_refresh_at")
@@ -199,15 +168,10 @@ def _load_watchlist() -> dict[str, Any]:
     current = data["version"] == WATCHLIST_VERSION
     return {
         "groups": _validate_groups(groups, source=source),
-        "review_groups": review_groups,
         "last_refresh_at": last_refresh_at,
         "cache_stale": not current or bool(data.get("cache_stale")),
         "account_key": data.get("account_key") if current else None,
     }
-
-
-def _all_groups(data: dict[str, Any]) -> list[dict[str, Any]]:
-    return [*data["groups"], *data["review_groups"]]
 
 
 def _find_group(groups: list[dict[str, Any]], identifier: str) -> dict[str, Any] | None:
@@ -374,9 +338,18 @@ def _remote_call(action: str, settings: dict[str, Any], **extra: Any) -> dict[st
         return _run_bridge(payload)
 
 
-def _fetch_remote(settings: dict[str, Any]) -> list[dict[str, Any]]:
-    result = _remote_call("fetch", settings)
+def _fetch_remote(settings: dict[str, Any], *, self_only: bool = False) -> list[dict[str, Any]]:
+    result = _remote_call("fetch", settings, self_only=self_only)
     return _validate_groups(result.get("groups"), source="同花顺")
+
+
+def fetch_self_stocks() -> list[str] | None:
+    """复盘只读云端星标组，不更新工作台缓存。None 表示未配置或无此组，空列表表示已清空。"""
+    settings = _settings()
+    if not settings["configured"]:
+        return None
+    groups = _fetch_remote(settings, self_only=True)
+    return next((g["symbols"] for g in groups if g["ths_id"] == SELF_STOCK_ID), None)
 
 
 def _needs_refresh(data: dict[str, Any], settings: dict[str, Any]) -> bool:
@@ -395,7 +368,6 @@ def get_status() -> dict[str, Any]:
         "auth_mode": settings["mode"],
         "account": _masked_username(settings["username"]) if settings["username"] else None,
         "group_count": len(data["groups"]),
-        "review_count": len(data["review_groups"]),
         "symbol_count": sum(len(group["symbols"]) for group in data["groups"]),
         "last_refresh_at": data.get("last_refresh_at"),
         "cache_stale": _needs_refresh(data, settings),
@@ -403,7 +375,7 @@ def get_status() -> dict[str, Any]:
 
 
 def list_groups() -> list[dict[str, Any]]:
-    return _all_groups(_load_watchlist())
+    return _load_watchlist()["groups"]
 
 
 def _save_remote_groups(
@@ -418,7 +390,7 @@ def _save_remote_groups(
         ths_id = group["id"]
         local_id = local_ids.get(ths_id) or f"ths:{uuid.uuid4().hex}"
         merged.append({**group, "id": local_id, "ths_id": ths_id})
-    _save_watchlist(merged, data["review_groups"], _now(), account_key=account_key)
+    _save_watchlist(merged, _now(), account_key=account_key)
     return list_groups()
 
 
@@ -458,69 +430,19 @@ def add_group(name: str) -> list[dict[str, Any]]:
     with _watchlist_lock():
         data = _load_watchlist()
         settings = _cloud_settings(data)
-        if _find_group(_all_groups(data), name) is not None:
+        if _find_group(data["groups"], name) is not None:
             raise THSSyncError(f"分组已存在：{name}")
         return _apply_operation(data, settings, {"type": "add_group", "name": name})
-
-
-def copy_group(group_id: str) -> list[dict[str, Any]]:
-    with _watchlist_lock():
-        data = _load_watchlist()
-        groups = _all_groups(data)
-        source = _require_group(groups, group_id)
-        existing_names = {group["name"] for group in groups}
-        name = f"{source['name']} · 复盘副本"
-        index = 2
-        while name in existing_names:
-            name = f"{source['name']} · 复盘副本 {index}"
-            index += 1
-        data["review_groups"].append(
-            {
-                "id": f"review:{uuid.uuid4().hex}",
-                "name": name,
-                "ths_id": None,
-                "symbols": list(source["symbols"]),
-                "readonly": False,
-                "kind": "review",
-                "source_name": source["name"],
-                "created_at": _now(),
-            }
-        )
-        _save_watchlist(**data)
-    return list_groups()
-
-
-def rename_group(group_id: str, name: str) -> list[dict[str, Any]]:
-    name = name.strip()
-    if not name:
-        raise THSSyncError("分组名称不能为空")
-    with _watchlist_lock():
-        data = _load_watchlist()
-        groups = _all_groups(data)
-        group = _require_group(groups, group_id)
-        if group["kind"] == "canonical":
-            raise THSSyncError("同花顺接口暂不支持重命名云端分组")
-        if _find_group(groups, name) is not None:
-            raise THSSyncError(f"分组名称已存在：{name}")
-        group["name"] = name
-        _save_watchlist(**data)
-    return list_groups()
 
 
 def remove_group(group_id: str) -> list[dict[str, Any]]:
     with _watchlist_lock():
         data = _load_watchlist()
-        group = _require_group(_all_groups(data), group_id)
-        if group["kind"] == "review":
-            data["review_groups"] = [
-                item for item in data["review_groups"] if item["id"] != group["id"]
-            ]
-            _save_watchlist(**data)
-            return list_groups()
+        group = _require_group(data["groups"], group_id)
         settings = _cloud_settings(data)
         if group["readonly"]:
             raise THSSyncError("只读分组不能删除")
-        if group.get("ths_id") == "__selfstock__":
+        if group.get("ths_id") == SELF_STOCK_ID:
             raise THSSyncError("“我的自选”不能删除，只能编辑其中股票")
         if not group.get("ths_id"):
             raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
@@ -533,11 +455,14 @@ def remove_group(group_id: str) -> list[dict[str, Any]]:
 
 def _editable_group(
     data: dict[str, Any], group_id: str
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    group = _require_group(_all_groups(data), group_id)
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    group = _require_group(data["groups"], group_id)
     if group["readonly"]:
         raise THSSyncError("该分组为只读")
-    return group, None if group["kind"] == "review" else _cloud_settings(data)
+    settings = _cloud_settings(data)
+    if not group.get("ths_id"):
+        raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
+    return group, settings
 
 
 def add_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:
@@ -557,12 +482,6 @@ def add_symbols_with_count(
         added = [symbol for symbol in normalized if symbol not in existing]
         if not added:
             return list_groups(), 0
-        if settings is None:
-            group["symbols"] = [*group["symbols"], *added]
-            _save_watchlist(**data)
-            return list_groups(), len(added)
-        if not group.get("ths_id"):
-            raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
         groups = _apply_operation(
             data,
             settings,
@@ -570,6 +489,35 @@ def add_symbols_with_count(
         )
         confirmed = next((g["symbols"] for g in groups if g["id"] == group["id"]), [])
         return groups, len(set(added).intersection(confirmed))
+
+
+def replace_symbol(group_id: str, old: str, new: str) -> list[dict[str, Any]]:
+    """回读同花顺确认新标的已加入后，再移除旧标的。"""
+    old, new = _normalize_symbol(old), _normalize_symbol(new)
+    with _watchlist_lock():
+        data = _load_watchlist()
+        group, settings = _editable_group(data, group_id)
+        symbols = group["symbols"]
+        if old not in symbols:
+            raise THSSyncError("原标的已不在本组，请刷新")
+        if new in symbols:
+            raise THSSyncError("新标的已在本组")
+        ths_id = group["ths_id"]
+        added = _apply_operation(
+            data, settings, {"type": "add_items", "group": ths_id, "symbols": [new]}
+        )
+        confirmed = _require_group(added, group["id"])["symbols"]
+        if new not in confirmed:
+            raise THSSyncError("未确认新标的已加入，已停止移除原标的")
+        if old not in confirmed:
+            return added
+        result = _apply_operation(
+            _load_watchlist(), settings, {"type": "remove_items", "group": ths_id, "symbols": [old]}
+        )
+        final = _require_group(result, group["id"])["symbols"]
+        if old in final or new not in final:
+            raise THSSyncError("未确认替换完成，请同步自选后查看")
+        return result
 
 
 def remove_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:
@@ -580,14 +528,6 @@ def remove_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:
         removed = [symbol for symbol in group["symbols"] if symbol in normalized]
         if not removed:
             return list_groups()
-        if settings is None:
-            group["symbols"] = [
-                symbol for symbol in group["symbols"] if symbol not in normalized
-            ]
-            _save_watchlist(**data)
-            return list_groups()
-        if not group.get("ths_id"):
-            raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
         return _apply_operation(
             data,
             settings,
