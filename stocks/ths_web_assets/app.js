@@ -411,7 +411,13 @@
       });
       applyData(data);
       elements.stockSymbols.value = "";
-      toast(group.kind === "review" ? `已添加 ${symbols.length} 只股票` : `已添加 ${symbols.length} 只股票并保存到同花顺`);
+      const added = data.added_count;
+      if (!added) {
+        toast("未确认到新增股票");
+        return;
+      }
+      const suffix = group.kind === "review" ? "" : "并保存到同花顺";
+      toast(`已添加 ${added} 只股票${suffix}`);
     } catch (error) {
       handleError(error);
     } finally {

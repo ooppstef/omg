@@ -117,6 +117,20 @@ test("未配置凭据时云端不可编辑，本地复盘副本可编辑", async
   assert.equal(page.remove().disabled, false);
 });
 
+test("按服务端确认数提示，旧页面重复提交不提示已保存", async () => {
+  const updated = { ...cloud, symbols: [...cloud.symbols, "000001.SZ", "000001.ZS"] };
+  async function submit(added_count) {
+    const page = await workbench({
+      mutate: async () => ok({ groups: [updated], status: ready, added_count }),
+    });
+    page.find("#stock-symbols").value = "600519.SH 000001.sz 000001.SZ";
+    await page.find("#stock-form").fire("submit");
+    return page.find("#toast-region").children.at(-1).textContent;
+  }
+  assert.equal(await submit(1), "已添加 1 只股票并保存到同花顺");
+  assert.equal(await submit(0), "未确认到新增股票");
+});
+
 test("进行中的写入不会被重复点击或回车重放", async () => {
   let finish;
   const page = await workbench({

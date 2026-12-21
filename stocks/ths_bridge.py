@@ -58,13 +58,7 @@ def _symbol(code: str, market: str | None) -> str:
 def _serialize_groups(groups: dict[str, Any]) -> list[dict[str, Any]]:
     result = []
     for group in groups.values():
-        symbols = []
-        seen = set()
-        for item in group.items:
-            symbol = _symbol(item.code, item.market)
-            if symbol not in seen:
-                seen.add(symbol)
-                symbols.append(symbol)
+        symbols = list(dict.fromkeys(_symbol(item.code, item.market) for item in group.items))
         result.append(
             {
                 "id": str(group.group_id),

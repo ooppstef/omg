@@ -35,6 +35,10 @@ def _local_group(local_id, name, symbols, ths_id=None, readonly=False):
     }
 
 
+def _seed_watchlist(groups):
+    ths_sync._save_watchlist(groups, account_key=ths_sync._settings()["account_key"])
+
+
 class TestTHSValidation(unittest.TestCase):
     def test_remote_group_gets_stable_local_id_and_binding(self):
         groups = ths_sync._validate_groups(
@@ -83,7 +87,7 @@ class TestTHSSync(unittest.TestCase):
         self.dotenv = patch.object(ths_sync, "load_dotenv", return_value=None)
         self.dotenv.start()
         ths_sync._MEMORY_COOKIES = None
-        ths_sync._save_watchlist([])
+        _seed_watchlist([])
 
     def tearDown(self):
         ths_sync._MEMORY_COOKIES = None
@@ -162,7 +166,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertTrue(data["cache_stale"])
 
     def test_refresh_replaces_cache_and_preserves_review_groups(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "旧分组", ["000001.SZ"], ths_id="0_1")]
         )
         groups = ths_sync.copy_group("local:a")
@@ -174,6 +178,118 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual([group["name"] for group in data["groups"]], ["新分组"])
         self.assertEqual(data["review_groups"][0]["id"], review_id)
         self.assertIsNotNone(data["last_refresh_at"])
+
+    def test_refresh_does_not_reuse_an_id_when_a_group_name_moves(self):
+        first = _remote_group("0_1", "观察", [])
+        renamed = _remote_group("0_1", "长期", [])
+        new = _remote_group("0_2", "观察", [])
+        with patch.object(ths_sync, "_remote_call", side_effect=[
+            {"groups": [first]}, {"groups": [renamed, new]}, {"groups": [renamed]},
+        ]) as remote:
+            original = ths_sync.refresh()[0]
+            kept, created = ths_sync.refresh()
+            self.assertEqual(kept["id"], original["id"])
+            self.assertNotEqual(kept["id"], created["id"])
+            ths_sync.remove_group(created["id"])
+        self.assertEqual(remote.call_args.kwargs["operations"][0]["group"], "0_2")
+
+    def test_switching_cookie_account_blocks_old_edits_and_preserves_copies(self):
+        first = _remote_group("0_1", "观察", ["600519.SH"])
+        second = _remote_group("0_1", "其他", [])
+        with patch.object(ths_sync, "_remote_call", side_effect=[
+            {"groups": [first]}, {"groups": [second]},
+        ]) as remote:
+            os.environ["OMG_THS_COOKIES"] = "userid=first-account; sessionid=first-session"
+            original = ths_sync.refresh()[0]
+            review = ths_sync.copy_group(original["id"])[-1]
+            saved = ths_sync._watchlist_path().read_text(encoding="utf-8")
+            self.assertNotIn("first-account", saved)
+            self.assertNotIn("first-session", saved)
+            os.environ["OMG_THS_COOKIES"] = "sessionid=new-session; userid=first-account"
+            self.assertFalse(ths_sync.get_status()["cache_stale"])
+            os.environ["OMG_THS_COOKIES"] = "userid=second-account; sessionid=another"
+            self.assertTrue(ths_sync.get_status()["cache_stale"])
+            ths_sync.add_symbols(review["id"], ["000001.SZ"])
+            for fn, args in (
+                (ths_sync.add_group, ("新组",)),
+                (ths_sync.remove_group, (original["id"],)),
+                (ths_sync.add_symbols, (original["id"], ["000001.SZ"])),
+                (ths_sync.remove_symbols, (original["id"], ["600519.SH"])),
+            ):
+                with self.subTest(fn=fn.__name__), self.assertRaisesRegex(
+                    ths_sync.THSSyncError, "先从同花顺刷新"
+                ):
+                    fn(*args)
+            self.assertEqual(remote.call_count, 1)
+            current, copy = ths_sync.refresh()
+            self.assertNotEqual(current["id"], original["id"])
+            self.assertEqual(copy["id"], review["id"])
+            self.assertEqual(copy["symbols"], ["600519.SH", "000001.SZ"])
+            self.assertFalse(ths_sync.get_status()["cache_stale"])
+            with self.assertRaisesRegex(ths_sync.THSSyncError, "分组不存在"):
+                ths_sync.remove_group(original["id"])
+            self.assertEqual(remote.call_count, 2)
+
+    def test_password_account_switch_requires_new_login_on_refresh(self):
+        with patch.object(ths_sync, "_run_bridge", side_effect=[
+            {"cookies": {"userid": "A"}}, {"groups": []},
+            {"cookies": {"userid": "B"}}, {"groups": []},
+        ]) as bridge:
+            ths_sync.refresh()
+            os.environ["OMG_THS_USERNAME"] = "second-account"
+            self.assertTrue(ths_sync.get_status()["cache_stale"])
+            ths_sync.refresh()
+        self.assertEqual(bridge.call_args.args[0]["cookies"], {"userid": "B"})
+        self.assertNotIn("second-account", ths_sync._watchlist_path().read_text())
+
+    def test_cookie_without_userid_tracks_session_but_not_cookie_order(self):
+        os.environ["OMG_THS_COOKIES"] = "sessionid=first; flag=1"
+        with patch.object(ths_sync, "_remote_call", return_value={"groups": []}):
+            ths_sync.refresh()
+        os.environ["OMG_THS_COOKIES"] = "flag=1; sessionid=first"
+        self.assertFalse(ths_sync.get_status()["cache_stale"])
+        os.environ["OMG_THS_COOKIES"] = "flag=1; sessionid=second"
+        self.assertTrue(ths_sync.get_status()["cache_stale"])
+        self.assertNotIn("first", ths_sync._watchlist_path().read_text())
+
+    def test_expired_login_retries_fetch_once_with_fresh_cookies(self):
+        with patch.object(ths_sync, "_run_bridge", side_effect=[
+            {"cookies": {"userid": "A", "sessionid": "expired"}},
+            ths_sync.THSSyncError("401"),
+            {"cookies": {"userid": "A", "sessionid": "current"}},
+            {"groups": []},
+        ]) as bridge:
+            ths_sync.refresh()
+        calls = [c.args[0] for c in bridge.call_args_list]
+        self.assertEqual([p["action"] for p in calls], ["login", "fetch", "login", "fetch"])
+        self.assertEqual(calls[-1]["cookies"]["sessionid"], "current")
+        self.assertNotIn("password", calls[-1])
+        self.assertNotIn("account_key", calls[-1])
+
+    def test_v4_cache_cannot_be_rebound_by_editing_a_local_copy(self):
+        path = ths_sync._watchlist_path()
+        path.write_text(json.dumps({
+            "version": 4, "groups": [_remote_group("0_1", "观察", ["600519.SH"])],
+            "cache_stale": False,
+        }), encoding="utf-8")
+        with patch.object(ths_sync, "_remote_call") as remote:
+            ths_sync.copy_group("0_1")
+            self.assertTrue(ths_sync.get_status()["cache_stale"])
+            with self.assertRaisesRegex(ths_sync.THSSyncError, "先从同花顺刷新"):
+                ths_sync.remove_group("0_1")
+        remote.assert_not_called()
+
+    def test_add_symbols_deduplicates_normalized_input_and_skips_empty_push(self):
+        group = _remote_group("0_1", "观察", ["600519.SH"])
+        updated = _remote_group("0_1", "观察", ["600519.SH", "000001.SZ", "000001.ZS"])
+        with patch.object(ths_sync, "_remote_call", side_effect=[
+            {"groups": [group]}, {"groups": [updated]},
+        ]) as remote:
+            group_id = ths_sync.refresh()[0]["id"]
+            ths_sync.add_symbols(group_id, ["600519.sh", "600519.SH"])
+            ths_sync.add_symbols(group_id, ["000001.sz", "600519.SH", "000001.ZS", "000001.SZ"])
+        self.assertEqual(remote.call_count, 2)
+        self.assertEqual(remote.call_args.kwargs["operations"][0]["symbols"], ["000001.SZ", "000001.ZS"])
 
     def test_add_group_writes_to_remote_immediately(self):
         final_remote = [_remote_group("0_3", "新组", [])]
@@ -188,7 +304,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(ths_sync._find_group(groups, "新组")["ths_id"], "0_3")
 
     def test_remove_group_writes_delete_immediately(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         with patch.object(
@@ -202,7 +318,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(groups, [])
 
     def test_add_symbols_writes_add_items_immediately(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         final_remote = [_remote_group("0_1", "观察", ["600519.SH", "300750.SZ"])]
@@ -220,7 +336,7 @@ class TestTHSSync(unittest.TestCase):
         )
 
     def test_remove_symbols_writes_remove_items_immediately(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [
                 _local_group(
                     "local:a", "观察", ["600519.SH", "000001.SZ"], ths_id="0_1"
@@ -239,7 +355,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(ths_sync._find_group(groups, "观察")["symbols"], ["600519.SH"])
 
     def test_failed_remote_write_does_not_change_cache(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         with patch.object(
@@ -262,7 +378,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertFalse(ths_sync.get_status()["cache_stale"])
 
     def test_missing_credentials_do_not_mark_cache_stale(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         with patch.dict(os.environ, {"OMG_DATA_DIR": self.tmp.name}, clear=True):
@@ -281,7 +397,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertFalse(ths_sync.get_status()["cache_stale"])
 
     def test_disk_failure_after_write_keeps_persistent_stale_state(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         original_save = ths_sync._save_private_json
@@ -327,7 +443,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertTrue(ths_sync.get_status()["cache_stale"])
 
     def test_copy_creates_local_review_group_without_remote_call(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         with patch.object(ths_sync, "_remote_call") as remote_call:
@@ -337,7 +453,7 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(review["symbols"], ["600519.SH"])
 
     def test_only_review_groups_can_be_renamed(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         with self.assertRaisesRegex(ths_sync.THSSyncError, "暂不支持重命名"):
@@ -348,14 +464,14 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(ths_sync._find_group(groups, review["id"])["name"], "复盘观察")
 
     def test_readonly_group_cannot_be_deleted(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "动态分组", [], ths_id="1_1", readonly=True)]
         )
         with self.assertRaisesRegex(ths_sync.THSSyncError, "只读分组"):
             ths_sync.remove_group("local:a")
 
     def test_self_group_cannot_be_deleted(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [
                 _local_group(
                     "self", "我的自选", ["600519.SH"], ths_id="__selfstock__"
@@ -366,7 +482,7 @@ class TestTHSSync(unittest.TestCase):
             ths_sync.remove_group("self")
 
     def test_review_symbol_edits_are_local_only(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         groups = ths_sync.copy_group("local:a")
@@ -526,7 +642,7 @@ class TestTHSEnvironment(unittest.TestCase):
         self.assertEqual(result, "***|***|***")
 
     def test_mutating_auth_error_is_not_retried(self):
-        ths_sync._MEMORY_COOKIES = {"userid": "old"}
+        ths_sync._MEMORY_COOKIES = ("old-account", {"userid": "old"})
         with (
             patch.dict(
                 os.environ,
@@ -540,7 +656,9 @@ class TestTHSEnvironment(unittest.TestCase):
             ) as bridge,
         ):
             with self.assertRaisesRegex(ths_sync.THSSyncError, "请先刷新"):
-                ths_sync._remote_call("push", operations=[{"type": "add_group", "name": "x"}])
+                ths_sync._remote_call(
+                    "push", ths_sync._settings(), operations=[{"type": "add_group", "name": "x"}]
+                )
         self.assertEqual(bridge.call_count, 1)
         self.assertIsNone(ths_sync._MEMORY_COOKIES)
 
@@ -667,7 +785,6 @@ class TestTHSWeb(unittest.TestCase):
         self.dotenv = patch.object(ths_sync, "load_dotenv", return_value=None)
         self.dotenv.start()
         ths_sync._MEMORY_COOKIES = None
-        ths_sync._save_watchlist([])
         self.app = ths_web.create_app()
         self.app.config["TESTING"] = True
         self.client = self.app.test_client()
@@ -791,6 +908,55 @@ class TestTHSWeb(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 413)
 
+    def test_symbol_routes_reject_mixed_types_before_editing(self):
+        with patch.object(ths_sync, "add_symbols_with_count") as add, patch.object(
+            ths_sync, "remove_symbols"
+        ) as remove:
+            for method in ("POST", "DELETE"):
+                with self.subTest(method=method):
+                    response = self.client.open(
+                        "/api/groups/local:a/symbols", method=method, headers=self.headers,
+                        json={"symbols": ["600519.SH", 600519]},
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertFalse(response.get_json()["ok"])
+        add.assert_not_called()
+        remove.assert_not_called()
+
+    def test_api_counts_only_confirmed_additions_even_for_a_stale_tab(self):
+        first = _remote_group("0_1", "观察", ["600519.SH"])
+        updated = _remote_group("0_1", "观察", ["600519.SH", "000001.SZ", "000001.ZS"])
+        with (
+            patch.dict(os.environ, {"OMG_THS_COOKIES": "userid=sample"}),
+            patch.object(ths_sync, "_remote_call", side_effect=[
+                {"groups": [first]}, {"groups": [updated]},
+            ]) as remote,
+        ):
+            group_id = ths_sync.refresh()[0]["id"]
+            review_id = ths_sync.copy_group(group_id)[-1]["id"]
+            for target in (group_id, review_id):
+                for expected in (1, 0):
+                    response = self.client.post(
+                        f"/api/groups/{target}/symbols", headers=self.headers,
+                        json={"symbols": ["600519.sh", "000001.sz", "000001.SZ"]},
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.get_json()["data"]["added_count"], expected)
+        self.assertEqual(remote.call_count, 2)
+
+    def test_missing_symbols_in_cloud_readback_do_not_count_as_added(self):
+        first = _remote_group("0_1", "观察", [])
+        with (
+            patch.dict(os.environ, {"OMG_THS_COOKIES": "userid=sample"}),
+            patch.object(ths_sync, "_remote_call", return_value={"groups": [first]}),
+        ):
+            group_id = ths_sync.refresh()[0]["id"]
+            response = self.client.post(
+                f"/api/groups/{group_id}/symbols", headers=self.headers,
+                json={"symbols": ["600519.SH"]},
+            )
+            self.assertEqual(response.get_json()["data"]["added_count"], 0)
+
     def test_sync_error_includes_fresh_cache_status(self):
         with (
             patch.object(
@@ -844,7 +1010,7 @@ class TestTHSWeb(unittest.TestCase):
         with_one = [{**group, "symbols": ["600519.SH"]}]
         with (
             patch.object(ths_sync, "add_group", return_value=[group]),
-            patch.object(ths_sync, "add_symbols", return_value=with_groups),
+            patch.object(ths_sync, "add_symbols_with_count", return_value=(with_groups, 2)),
             patch.object(ths_sync, "remove_symbols", return_value=with_one),
             patch.object(ths_sync, "remove_group", return_value=[]),
             patch.object(ths_sync, "get_status", return_value={"last_refresh_at": "now"}),
@@ -880,7 +1046,7 @@ class TestTHSWeb(unittest.TestCase):
             self.assertEqual(response.get_json()["data"]["groups"], [])
 
     def test_copy_and_rename_review_group_through_api(self):
-        ths_sync._save_watchlist(
+        _seed_watchlist(
             [_local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")]
         )
         response = self.client.post(

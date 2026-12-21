@@ -6,7 +6,6 @@
 import json
 from pathlib import Path
 import os
-import urllib.error
 import urllib.request
 import webbrowser
 
@@ -25,12 +24,22 @@ def _json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _request_symbols() -> list[str]:
+    symbols = _json_body().get("symbols")
+    if not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols):
+        abort(400)
+    return symbols
+
+
 def _ok(data):
     return jsonify({"ok": True, "data": data})
 
 
-def _groups_payload(groups):
-    return {"groups": groups, "status": ths_sync.get_status()}
+def _groups_response(groups, *, added_count=None):
+    data = {"groups": groups, "status": ths_sync.get_status()}
+    if added_count is not None:
+        data["added_count"] = added_count
+    return _ok(data)
 
 
 def create_app() -> Flask:
@@ -41,7 +50,7 @@ def create_app() -> Flask:
     @app.before_request
     def local_only():
         host = request.host.split(":", 1)[0].strip("[]")
-        if host not in {"127.0.0.1", "localhost", "::1"}:
+        if host not in {"127.0.0.1", "localhost"}:
             abort(403)
         if request.path.startswith("/api/"):
             if request.headers.get("X-OMG-Requested-With") != "omg-ths-web":
@@ -115,38 +124,33 @@ def create_app() -> Flask:
     @app.post("/api/groups")
     def add_group():
         name = str(_json_body().get("name") or "").strip()
-        return _ok(_groups_payload(ths_sync.add_group(name)))
+        return _groups_response(ths_sync.add_group(name))
 
     @app.delete("/api/groups/<group_id>")
     def remove_group(group_id):
-        return _ok(_groups_payload(ths_sync.remove_group(group_id)))
+        return _groups_response(ths_sync.remove_group(group_id))
 
     @app.post("/api/groups/<group_id>/copy")
     def copy_group(group_id):
-        return _ok(_groups_payload(ths_sync.copy_group(group_id)))
+        return _groups_response(ths_sync.copy_group(group_id))
 
     @app.post("/api/groups/<group_id>/rename")
     def rename_group(group_id):
         name = str(_json_body().get("name") or "").strip()
-        return _ok(_groups_payload(ths_sync.rename_group(group_id, name)))
+        return _groups_response(ths_sync.rename_group(group_id, name))
 
     @app.post("/api/groups/<group_id>/symbols")
     def add_symbols(group_id):
-        symbols = _json_body().get("symbols")
-        if not isinstance(symbols, list):
-            abort(400)
-        return _ok(_groups_payload(ths_sync.add_symbols(group_id, symbols)))
+        groups, count = ths_sync.add_symbols_with_count(group_id, _request_symbols())
+        return _groups_response(groups, added_count=count)
 
     @app.delete("/api/groups/<group_id>/symbols")
     def remove_symbols(group_id):
-        symbols = _json_body().get("symbols")
-        if not isinstance(symbols, list):
-            abort(400)
-        return _ok(_groups_payload(ths_sync.remove_symbols(group_id, symbols)))
+        return _groups_response(ths_sync.remove_symbols(group_id, _request_symbols()))
 
     @app.post("/api/refresh")
     def refresh():
-        return _ok(_groups_payload(ths_sync.refresh()))
+        return _groups_response(ths_sync.refresh())
 
     return app
 
@@ -159,13 +163,7 @@ def _existing_workbench(url: str) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=1) as response:
             payload = json.loads(response.read().decode("utf-8"))
-    except (
-        urllib.error.URLError,
-        TimeoutError,
-        OSError,
-        UnicodeDecodeError,
-        json.JSONDecodeError,
-    ):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     return (
         isinstance(payload, dict)
