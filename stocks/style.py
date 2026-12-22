@@ -44,7 +44,7 @@ def _pct(v: Optional[float]) -> str:
     return f"{v * 100:+.2f}%"
 
 
-def _ret(series: pd.Series, n: int) -> Optional[float]:
+def period_return(series: pd.Series, n: int) -> Optional[float]:
     s = (
         pd.to_numeric(series, errors="coerce")
         .replace([float("inf"), float("-inf")], pd.NA)
@@ -79,9 +79,9 @@ def compute_style_features(closes: dict[str, pd.Series]) -> dict[str, Any]:
 
     feat: dict[str, Any] = {"ok": True}
     for key in needed:
-        feat[f"ret5_{key}"] = _ret(frame[key], 5)
-        feat[f"ret20_{key}"] = _ret(frame[key], 20)
-        feat[f"ret60_{key}"] = _ret(frame[key], 60)
+        feat[f"ret5_{key}"] = period_return(frame[key], 5)
+        feat[f"ret20_{key}"] = period_return(frame[key], 20)
+        feat[f"ret60_{key}"] = period_return(frame[key], 60)
 
     def excess(a: str, b: str, n: int) -> Optional[float]:
         ra, rb = feat.get(f"ret{n}_{a}"), feat.get(f"ret{n}_{b}")
@@ -149,7 +149,7 @@ def classify_style(feat: dict[str, Any]) -> tuple[str, list[str]]:
     # 短线切防守、中线科技仍强：优先解释「当下」并标注中线
     if e5_div >= 0.02 and e5_kc <= -0.03 and e20_kc >= 0.05:
         return STATE_DIVIDEND, [
-            "红利防守（短线）：资金从科技切向红利",
+            "红利防守（短线）：红利指数相对科创50走强",
             f"科创5日超额{_pct(e5_kc)}，红利5日超额{_pct(e5_div)}",
             f"注意：科创20日超额仍达{_pct(e20_kc)}，中线主线未确认破坏",
         ]

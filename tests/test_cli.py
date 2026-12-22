@@ -1,11 +1,15 @@
+from contextlib import redirect_stdout
 import io
 import sys
 import types
 import unittest
 from unittest.mock import patch
 
+import pandas as pd
+
 import main_controller
 from stocks import main
+from stocks.filter import entry
 
 
 class TestCli(unittest.TestCase):
@@ -37,6 +41,90 @@ class TestCli(unittest.TestCase):
     def test_main_returns_nonzero_when_command_fails(self, _run):
         with patch("sys.argv", ["omg", "mood"]):
             self.assertEqual(main_controller.main(), 1)
+
+
+class TestFilterEntry(unittest.TestCase):
+    def test_current_pool_uses_current_names_and_counts_unknown_identity(self):
+        all_data = {
+            "000001": object(),
+            "000002": object(),
+            "000003": object(),
+            "000004": object(),
+            "000005": object(),
+            "000099": object(),
+        }
+        universe = {
+            "000001": "当期正常",
+            "000002": "ST样本",
+            "000003": "退市样本",
+            "000004": "",
+            "000005": "",
+        }
+        name_map = {"000001": "ST旧名", "000004": "基础表名称"}
+
+        pool, names, stats = entry._build_current_pool(all_data, universe, name_map)
+
+        self.assertEqual(list(pool), ["000001", "000004"])
+        self.assertEqual(names, {"000001": "当期正常", "000004": "基础表名称"})
+        self.assertEqual(
+            stats,
+            {"not_current": 1, "st_or_delisted": 2, "unknown": 1},
+        )
+
+    def test_run_strategy_filters_to_current_universe_and_target_date(self):
+        universe = {
+            "000001": "当期正常",
+            "000002": "ST样本",
+            "000003": "退市样本",
+            "000004": "",
+        }
+        all_data = {
+            code: pd.DataFrame({"close": [10.0]})
+            for code in ("000001", "000002", "000003", "000004", "000099")
+        }
+        screened = []
+
+        def strategy(code, _df):
+            screened.append(code)
+            return {"code": code, "name": "", "总分": 1.0}
+
+        output = io.StringIO()
+        with (
+            patch.object(entry.filter_db, "get_current_universe", return_value=universe),
+            patch.object(entry.filter_db, "ensure_data", return_value="2026-07-17") as ensure,
+            patch.object(entry.filter_db, "load_all", return_value=all_data) as load,
+            patch.object(entry, "_get_name_map", return_value={}),
+            patch.object(entry.indicator, "compute_all", side_effect=lambda df: df),
+            patch.object(entry, "STRATEGIES", {"1": ("测试策略", strategy)}),
+            redirect_stdout(output),
+        ):
+            self.assertTrue(entry.run_strategy("1"))
+
+        ensure.assert_called_once_with(progress=True, codes=["000001", "000004"])
+        load.assert_called_once_with(min_rows=60, target_date="2026-07-17")
+        self.assertEqual(screened, ["000001"])
+        text = output.getvalue()
+        self.assertIn("实际筛选池 1 只", text)
+        self.assertIn("排除非当期 1", text)
+        self.assertIn("ST/退市 2", text)
+        self.assertIn("身份未知 1", text)
+        self.assertIn("000001 当期正常", text)
+
+    def test_result_lines_show_trigger_type_and_unmet_conditions(self):
+        hit = {
+            "code": "000001",
+            "name": "测试股",
+            "形态": "窄幅企稳",
+            "候选类型": "高风险修复",
+            "触发类型": "修复入选",
+            "未满足关键条件": "触发量能不足；PPO修复不足",
+            "风险说明": "触发量能不足，PPO修复不足",
+        }
+
+        text = "\n".join(entry._result_lines(1, hit))
+
+        self.assertIn("触发类型:修复入选", text)
+        self.assertIn("未满足关键条件:触发量能不足；PPO修复不足", text)
 
 
 if __name__ == "__main__":

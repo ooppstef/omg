@@ -1,5 +1,6 @@
 import os
 from contextlib import closing
+from pathlib import Path
 
 import adata
 import sqlite3
@@ -17,6 +18,20 @@ BASE_DATA_REQUIRED_EXCHANGES = {"SH", "SZ"}
 def dir_path():
     legacy = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stocks.db")
     return str(data_file("stocks.db", legacy_path=legacy))
+
+
+def base_names() -> dict[str, str]:
+    """只读本地简称。尚未初始化基础表时，交由调用方标记身份缺口。"""
+    path = Path(dir_path())
+    if not path.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+            return {code: name.strip() for code, name in conn.execute("SELECT code, name FROM Base") if name}
+    except sqlite3.OperationalError as exc:
+        if "no such table: Base" not in str(exc):
+            raise
+        return {}
 
 
 def init_table():

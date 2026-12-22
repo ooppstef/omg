@@ -58,7 +58,7 @@ omg chat --skill omg-theme-research    # 强制挂载主题研究
 
 日复盘首次提问会一次取齐 10 项行情，再由模型按主线和候选补查龙头、问财、新闻。普通追问沿用上下文。批量行情独立于 research 的 16 次补充工具额度。轮动首批每组给前 10 名与总数，`rot` 可取完整明细。单轮共享同源行情，已完成交易日的情绪四池保存在用户数据目录的 `mood_history.json`，当天不落盘。现有行情工具仍有进程内短缓存，默认 300 秒。
 
-**日复盘自选**　配置同花顺后，日复盘直接读取云端星标组「我的自选」，无需启动工作台。行情摘要和逐股分析共用这一轮的名单。仅在未配置账号或分组不存在时使用 `stocks/my_list.txt` 的 `# 自选`。分组为空时保持为空，登录或网络异常时报告取数失败。工作台当前选中的分组不影响复盘，`omg list` 和 `omg notice` 仍读原文件。
+**日复盘自选**　配置同花顺后，日复盘直接读取云端星标组「我的自选」，无需启动工作台。行情摘要和逐股分析共用本轮名单与腾讯报价，补查时复用成功项。仅在未配置账号或分组不存在时使用 `stocks/my_list.txt` 的 `# 自选`。分组为空时保持为空，登录或网络异常时报告取数失败。工作台当前选中的分组不影响复盘，`omg list` 和 `omg notice` 仍读原文件。股票可写成六位代码或带 `.SH`、`.SZ`、`.BJ` 后缀的代码，北交所 920 段按北京市场查询。
 
 ```sh
 python -m stocks.ai.daily_review  # 只取行情，标准输出含自选数据，耗时输出到 stderr
@@ -70,12 +70,19 @@ OMG_REVIEW_TIMING=1 python main_controller.py chat "今日复盘"  # 用项目 P
 日复盘默认交付固定版式 HTML，不再把 Markdown 全文当最终结果。HTML 外壳与样式在 `stocks/templates/daily_review.html`，渲染器：
 
 ```sh
+market_json="$(mktemp)"
+python -m stocks.ai.daily_review > "$market_json"
+# 根据本次行情编写 output/review_body.html 后执行
 python scripts/render_daily_review.py output/review_body.html \
-  --title "A 股日复盘 · 数据日 2026-10-27" \
-  --date 2026-10-27 --archive --open
+  --evidence "$market_json" --archive --open
+rm -f "$market_json"
 ```
 
 `review_body.html` 是 HTML 片段，需包含 8 个 section：结论 / 盘面仪表 / 主线与轮动 / 涨跌榜 / 近期强势 / 自选操作建议 / 底部启动与推荐关注 / 风险与动作。渲染器会自动补全 CSS/JS 外壳，并按 `<运行日>_复盘/<数据日>_复盘.html` 归档到桌面。`omg chat` 启用日复盘 skill 时也会在回答完成后自动落成 HTML；设置 `OMG_CHAT_HTML=0` 可关闭。
+
+上例的 `market_json` 指向本轮 `python -m stocks.ai.daily_review` 的标准输出文件。文件包含自选数据，仅在本地临时使用。渲染器从证据读取交易日，核对可定位到具体股票的简称、行情、三日偏离、空间和规则动作，冲突项标记为数据缺口。没有行情 JSON 时可使用 `--date 2026-10-27` 或正文中的「数据日」标记，此时只能核对本地简称和可从正文直接判断的规则矛盾。
+
+普通追问不会重新生成复盘。需要更新时明确说「今日复盘」或「帮我复盘」。风格按四指数共同日期计算，个股超额单独对齐沪深 300。龙头信号保留原名次，以计划人数计算扩散比例，日线推断的开板只作近似。强势榜和启动榜的下跌股若缺少关键量能或均线、无法判断回落性质，原本的「低吸」「追高」改为「待核实」。已有独立风险依据的「不参与」优先。
 
 ## 其他命令
 
@@ -86,7 +93,7 @@ python scripts/render_daily_review.py output/review_body.html \
 | `omg init` | 初始化自选文件与股票基础数据（安装后执行一次） |
 | `omg hot` | 概念强度 Top10（近 10 日超额收益与成交额加权） |
 | `omg rot` | 近 5 日板块轮动：回流优先 / 升温接力 / 放弃观察 |
-| `omg crowd` | 行业交易拥挤度（3 年成交额分位） |
+| `omg crowd` | 行业交易拥挤度（近 5 日成交额占比在实际历史区间中的分位） |
 | `omg etf` | 主题 ETF 短线 / 中线状态与量价点评 |
 | `omg mood` | 涨停四池的市场情绪阶段 |
 | `omg style` | 大小盘 / 科技 / 红利风格结构 |
@@ -96,6 +103,8 @@ python scripts/render_daily_review.py output/review_body.html \
 | `omg copy` | 把 `# 自选` 同步到 shell 环境变量 `OMG_COPY_TARGET_PATH` 指定的文件 |
 
 `omg filter` 首次运行会拉取全市场约 200 个交易日的日线并落库，耗时较长；之后按交易日增量更新，日线缓存在 `stocks.db`（见「数据与缓存」），体积可能达到数百 MB。运行后按菜单提示选择策略（当前仅 1 个），按 ESC 退出。
+
+筛选使用当期名单，排除 ST、退市、身份不明、缺目标日行情及历史不足 60 根的股票。盘中只读上一已收盘交易日。历史名单和 ST 状态需按当时的数据另行核对。触发路径（完整触发、修复入选）与候选分级（标准企稳、高风险修复）分别显示，弱项不改变原分级。趋势门槛通过后固定为 50 分，总分反映规则匹配程度，不能解释为胜率或预期收益。
 
 ### 6. 同花顺自选工作台（可选 Web UI）
 
@@ -126,15 +135,16 @@ OMG_THS_COOKIES=userid=...; sessionid=...
 
 启动本机工作台：
 
+请在已安装本项目及 `.[ths]` 可选依赖的 Python 3.10–3.13 环境中启动。使用虚拟环境时，先在终端激活它，再运行以下命令。
+
 ```sh
 omg web
 ```
 
-也可以使用平台启动器：
+也可以在同一个终端运行 `python scripts/ths_web.py`。双击启动器时，图形界面可能使用另一套 Python。只有下列命令能找到已安装项目依赖的环境时才适合双击。
 
-- macOS：双击 `scripts/start_ths_web.command`
-- Windows：双击 `scripts/start_ths_web.bat`
-- 或运行 `python scripts/ths_web.py`
+- macOS 的 `scripts/start_ths_web.command` 使用 `python3`。
+- Windows 的 `scripts/start_ths_web.bat` 优先使用 `py -3`，找不到时使用 `python`。
 
 浏览器会打开 `http://127.0.0.1:8765`。工作台仅监听本机回环地址。使用同一同花顺账号时，分组和自选股可在不同设备上查看。打开工作台会自动拉取一次云端数据。页面已打开时，点「同步自选」获取其他设备上的修改。
 
@@ -197,9 +207,11 @@ omg init
 
 ```sh
 OMG_LLM_BASE_URL=https://your-endpoint/v1
-OMG_LLM_API_KEY=sk-...     # 必填
+# 必填
+OMG_LLM_API_KEY=sk-...
 OMG_LLM_MODEL=your-model
-OMG_LLM_TIMEOUT=120        # 可选，秒，1..600；不填默认 60
+# 可选，秒，1..600；不填默认 60
+OMG_LLM_TIMEOUT=120
 ```
 
 其他可选配置（shell 环境变量；`omg chat` 也会读取 `.env` 中的同名项）：`OMG_SEARCH_MAX_RESULTS`（web_search 条数，默认 5，1..20）、`OMG_MOOD_DAYS` / `OMG_STYLE_DAYS`（趋势天数，默认 8）、`OMG_ETF_MAX`（只扫前 N 只 ETF，便于快速试跑）、`OMG_CHAT_HTML=0`（关闭 `omg chat` 日复盘自动落 HTML）。`OMG_DISABLE_DOTENV=1` 只能通过 shell 环境变量设置，用于跳过 `.env`。

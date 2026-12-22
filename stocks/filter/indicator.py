@@ -3,6 +3,8 @@
 import talib
 import numpy as np
 
+from stocks.quote import close_location
+
 
 def compute_all(df):
     """计算全部指标，列名与原实现保持一致。"""
@@ -63,8 +65,14 @@ def compute_all(df):
     vol_ma20_shifted[0] = np.nan
     df["rv20"] = v / np.where(vol_ma20_shifted == 0, np.nan, vol_ma20_shifted)
 
-    # 收盘在日内区间的位置，辅助区分吸筹 / 派发
+    # 收盘在日内区间的位置，辅助区分吸筹 / 派发。
+    # 先向量化计算，仅对策略阈值附近的浮点边界用十进制价格复核，
+    # 避免 0.70 被误差漏选，也不让全市场日线逐行付出 Decimal 开销。
     spread = h - low
-    df["close_loc"] = (c - low) / np.where(spread == 0, np.nan, spread)
+    values = (c - low) / np.where(spread == 0, np.nan, spread)
+    for threshold in (0.2, 0.25, 0.3, 0.6, 0.7, 0.75):
+        for index in np.flatnonzero(np.isclose(values, threshold, rtol=0, atol=1e-12)):
+            values[index] = close_location(h[index], low[index], c[index])
+    df["close_loc"] = values
 
     return df

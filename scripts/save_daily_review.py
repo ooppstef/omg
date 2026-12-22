@@ -24,7 +24,7 @@ import argparse
 from datetime import date
 from pathlib import Path
 
-from stocks import review_html
+from stocks import review_checks, review_html
 
 
 def main() -> int:
@@ -33,7 +33,7 @@ def main() -> int:
     parser.add_argument(
         "--date",
         dest="data_date",
-        help="复盘对应的数据日，默认今天；支持 2026-10-26 / 2026_10_26",
+        help="复盘对应的数据日，默认读取页面的数据日标记",
     )
     parser.add_argument("--open", action="store_true", help="归档后打开文件")
     args = parser.parse_args()
@@ -43,8 +43,13 @@ def main() -> int:
         raise SystemExit(f"文件不存在: {source}")
 
     try:
-        data_date = review_html.parse_date(args.data_date)
-    except review_html.ReviewHTMLError as exc:
+        declared = review_checks.declared_day(source.read_text(encoding="utf-8"))
+        if not args.data_date and not declared:
+            raise SystemExit("无法确认复盘数据日，请提供 --date")
+        data_date = review_html.parse_date(args.data_date or declared)
+        if declared and data_date.isoformat() != declared:
+            raise SystemExit(f"指定数据日 {data_date} 与页面数据日 {declared} 不一致")
+    except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
 
     dest = (

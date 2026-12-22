@@ -154,6 +154,47 @@ class TestConceptStrengthRanking(unittest.TestCase):
             ["有效概念"],
         )
 
+    @patch(
+        "stocks.ana.as_completed",
+        side_effect=lambda futures: reversed(list(futures)),
+    )
+    @patch("stocks.ana._get_benchmark_returns", return_value={"2099-01-02": 0.0})
+    @patch("stocks.ana.adata.stock.market.get_market_concept_ths")
+    @patch("stocks.ana.adata.stock.info.all_concept_code_ths")
+    def test_ranking_uses_raw_scores_then_stable_code_name_order(
+        self,
+        concept_list,
+        concept_market,
+        _benchmark,
+        _as_completed,
+    ):
+        concept_list.return_value = pd.DataFrame(
+            [
+                {"index_code": "C", "name": "同分丙"},
+                {"index_code": "A", "name": "同分甲"},
+                {"index_code": "B", "name": "未舍入高分"},
+            ]
+        )
+        changes = {"A": 0.61, "B": 0.615, "C": 0.61}
+
+        def market(index_code):
+            return pd.DataFrame(
+                {
+                    "trade_date": ["2099-01-02"],
+                    "change_pct": [changes[index_code]],
+                    "amount": [100.0],
+                }
+            )
+
+        concept_market.side_effect = market
+
+        result = ana.concept_strength_top10(days=1, top=10, print_result=False)
+
+        self.assertEqual(
+            result["2099-01-02"],
+            [("未舍入高分", 1.0), ("同分甲", 1.0), ("同分丙", 1.0)],
+        )
+
 
 class TestHotListDataQuality(unittest.TestCase):
     @patch("stocks.ana.adata.sentiment.hot.pop_rank_100_east")

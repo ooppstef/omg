@@ -17,6 +17,8 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+from stocks import review_checks
+
 SECTION_IDS = (
     "conclusion",
     "market",
@@ -397,15 +399,20 @@ def deliver(
     desktop: str | Path | None = None,
     run_date: str | date | datetime | None = None,
     mode: str = "auto",
+    evidence: dict | None = None,
 ) -> Path:
     """把 HTML body 或 Markdown 复盘渲染、落盘并归档，返回最终路径。"""
     if mode not in {"auto", "body", "markdown"}:
         raise ReviewHTMLError(f"未知渲染模式: {mode}")
     target = parse_date(data_date)
+    day = review_checks.data_day(evidence or {})
+    if day and day != target.isoformat():
+        raise ReviewHTMLError(f"归档日 {target} 与行情数据日 {day} 不一致")
     if mode == "body" or (mode == "auto" and looks_like_body(content)):
         rendered = render_body(content, title=title)
     else:
         rendered = render_markdown(content, title=title, data_date=target)
+    rendered = review_checks.checked_html(rendered, target, evidence or {})
     out = Path(output).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(rendered, encoding="utf-8")

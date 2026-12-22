@@ -1,4 +1,6 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import pandas as pd
@@ -15,6 +17,7 @@ from stocks.crowd import (
     fetch_market_amount,
     history_start_date,
     percentile_rank,
+    print_crowding_table,
     rank_crowding_rows,
     rolling_mean,
 )
@@ -52,6 +55,21 @@ class TestCrowdMath(unittest.TestCase):
         short.index = pd.date_range("2024-01-01", periods=50, freq="B")
         result = crowding_from_shares(short)
         self.assertFalse(result["available"])
+        self.assertEqual(
+            result["history_start"],
+            short.index[SHARE_SMOOTH_DAYS - 1].strftime("%Y-%m-%d"),
+        )
+        self.assertEqual(
+            result["history_end"], short.index[-2].strftime("%Y-%m-%d")
+        )
+        self.assertEqual(result["history_samples"], len(short) - SHARE_SMOOTH_DAYS)
+
+    def test_history_range_accepts_string_trade_dates(self):
+        index = pd.bdate_range("2025-01-02", periods=130).strftime("%Y-%m-%d")
+        share = pd.Series([0.01] * 129 + [0.05], index=index)
+        result = crowding_from_shares(share)
+        self.assertEqual(result["history_start"], index[SHARE_SMOOTH_DAYS - 1])
+        self.assertEqual(result["history_end"], index[-2])
 
     def test_crowding_from_shares_percentile(self):
         # 注意：分位基于 share_5d。末尾须连续抬高 ≥5 日，否则会被 5 日均值稀释。
@@ -65,6 +83,12 @@ class TestCrowdMath(unittest.TestCase):
         self.assertGreaterEqual(result["crowd_pct"], 90.0)
         self.assertGreaterEqual(result["history_days"], MIN_HISTORY_DAYS)
         self.assertIn("share", result)
+        self.assertEqual(
+            result["history_start"],
+            s.index[SHARE_SMOOTH_DAYS - 1].strftime("%Y-%m-%d"),
+        )
+        self.assertEqual(result["history_end"], s.index[-2].strftime("%Y-%m-%d"))
+        self.assertEqual(result["history_samples"], len(s) - SHARE_SMOOTH_DAYS)
 
     def test_crowding_from_shares_boundary_history(self):
         # 满 5 日平滑后，非空 share_5d 恰为 MIN_HISTORY_DAYS（含当日）→ 历史不足
@@ -157,6 +181,9 @@ class TestShareSeries(unittest.TestCase):
             "share_5d": 0.1,
             "crowd_pct": 80.0,
             "history_days": 120,
+            "history_start": "2025-01-02",
+            "history_end": "2026-07-16",
+            "history_samples": 120,
         }
         market = pd.Series([1000.0], index=["2026-07-16"])
 
@@ -164,6 +191,9 @@ class TestShareSeries(unittest.TestCase):
 
         self.assertEqual(result["trade_date"], "2026-07-16")
         self.assertEqual(result["change_pct"], 1.0)
+        self.assertEqual(result["history_start"], "2025-01-02")
+        self.assertEqual(result["history_end"], "2026-07-16")
+        self.assertEqual(result["history_samples"], 120)
 
     @patch("stocks.crowd.fetch_board_frame_ths")
     @patch("stocks.crowd.fetch_board_frame_em")
@@ -186,6 +216,30 @@ class TestShareSeries(unittest.TestCase):
         )
 
         self.assertEqual(frame.attrs["amount_source"], "ths_same_name_proxy")
+
+    def test_table_shows_actual_history_range_and_uses_bounded_high_label(self):
+        rows = [
+            {
+                "board_name": "短历史测试",
+                "share": 0.1,
+                "share_5d": 0.12,
+                "crowd_pct": 100.0,
+                "change_pct": 1.0,
+                "history_start": "2025-08-01",
+                "history_end": "2026-07-21",
+                "history_samples": 166,
+                "top_stocks": [],
+            }
+        ]
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            print_crowding_table(rows)
+
+        text = output.getvalue()
+        self.assertIn("2025-08-01~2026-07-21（166个样本）", text)
+        self.assertIn("区间新高", text)
+        self.assertNotIn("近3年新高", text)
 
 
 class TestRank(unittest.TestCase):
@@ -234,6 +288,47 @@ class TestRank(unittest.TestCase):
 
         self.assertEqual([row["code"] for row in rows], ["600001"])
         self.assertEqual(rows[0]["as_of"], "2026-07-21")
+
+    @patch("stocks.crowd.adata.stock.market.list_market_current")
+    @patch("stocks.crowd._fetch_em_constituents")
+    def test_representative_quotes_all_empty_return_no_stocks(
+        self,
+        constituents,
+        current,
+    ):
+        constituents.return_value = [("600001", "甲"), ("600002", "乙")]
+        current.return_value = pd.DataFrame(
+            [
+                {
+                    "stock_code": "600001",
+                    "short_name": "甲",
+                    "price": None,
+                    "amount": None,
+                    "change_pct": None,
+                    "trade_date": None,
+                },
+                {
+                    "stock_code": "600002",
+                    "short_name": "乙",
+                    "price": 8.6,
+                    "amount": None,
+                    "change_pct": None,
+                    "trade_date": "2026-07-21",
+                },
+            ]
+        )
+
+        self.assertEqual(crowd._fetch_concept_top_stocks("BK001", top_n=3), [])
+
+    @patch("stocks.crowd.adata.stock.info.concept_constituent_ths")
+    @patch("stocks.crowd._fetch_em_constituents", return_value=[])
+    def test_missing_eastmoney_constituents_do_not_send_bk_code_to_ths(
+        self,
+        _constituents,
+        ths_constituents,
+    ):
+        self.assertEqual(crowd._fetch_concept_top_stocks("BK001", top_n=3), [])
+        ths_constituents.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -308,6 +308,32 @@ class TestFetchDegradation(unittest.TestCase):
         fetch.assert_not_called()
 
 
+class TestFetchStyleInfo(unittest.TestCase):
+    def test_benchmark_reuses_raw_hs300_window_aligned_to_quote_date(self):
+        common_index = pd.bdate_range(end="2026-10-15", periods=80)
+        common = pd.Series([100.0 + i for i in range(80)], index=common_index)
+        raw_index = pd.bdate_range(end="2026-10-19", periods=81)
+        raw_hs300 = pd.Series([50.0 + i * 2.0 for i in range(81)], index=raw_index)
+        closes = {
+            "hs300": raw_hs300,
+            "zz1000": common,
+            "kc50": common,
+            "dividend": common,
+        }
+
+        with mock.patch("stocks.style.fetch_style_closes", return_value=closes), mock.patch(
+            "stocks.style.fetch_index_close"
+        ) as fetch_index:
+            info = strength.fetch_style_info(quote_date=_DAY)
+
+        self.assertEqual(info["as_of"], "2026-10-15")
+        self.assertEqual(info["benchmark_as_of"], _DAY)
+        aligned = raw_hs300.loc[raw_hs300.index <= pd.Timestamp(_DAY)]
+        expected_ret5 = (aligned.iloc[-1] / aligned.iloc[-6] - 1.0) * 100.0
+        self.assertAlmostEqual(info["benchmark"]["ret5_hs300"], expected_ret5, places=2)
+        fetch_index.assert_not_called()
+
+
 class TestScoring(unittest.TestCase):
     def test_score_boards_percentile_is_monotonic_and_below_100(self):
         rows = [
@@ -335,6 +361,7 @@ class TestScoring(unittest.TestCase):
         self.assertEqual(strength._breadth_label(0.9), strength.BREADTH_WIDE)
         self.assertEqual(strength._breadth_label(0.5), strength.BREADTH_MIXED)
         self.assertEqual(strength._breadth_label(0.2), strength.BREADTH_NARROW)
+        self.assertEqual(strength.BREADTH_NARROW, "上涨家数占比≤40%")
         self.assertIsNone(strength._breadth_label(None))
         self.assertEqual(strength._stage_of(1.0, 1.0, 1.0), strength.STAGE_LEAD)
         self.assertEqual(strength._stage_of(0.0, 1.0, 1.0), strength.STAGE_COOL)
@@ -376,6 +403,31 @@ class TestSentiment(unittest.TestCase):
 
     def test_sentiment_from_zt_empty(self):
         self.assertEqual(strength._sentiment_from_zt([]), {"ok": False, "limit_up": 0})
+
+    def test_sentiment_from_zt_filters_suspension_placeholders(self):
+        flat = {
+            "代码": "600000",
+            "名称": "平盘",
+            "所属行业": "汽车零部",
+            "连板数": 1,
+            "最新价": 10.0,
+            "成交额": 100.0,
+            "涨跌幅": 0.0,
+        }
+        rows = [
+            flat,
+            {**flat, "代码": "600001", "成交额": 0.0},
+            {**flat, "代码": "600002", "最新价": 0.0},
+            {**flat, "代码": "600003", "涨跌幅": -100.0},
+        ]
+
+        sent = strength._sentiment_from_zt(rows)
+
+        self.assertTrue(sent["ok"])
+        self.assertEqual(sent["limit_up"], 1)
+        self.assertEqual(sent["height"], 1)
+        self.assertEqual(sent["first_board_ratio"], 1.0)
+        self.assertEqual(sent["industry_counts"], {"汽车零部": 1})
 
 
 class TestRegime(unittest.TestCase):
@@ -726,10 +778,15 @@ class TestCandidates(unittest.TestCase):
         self.assertEqual(full["points"], 20.0)
         self.assertEqual(len(full["hits"]), 11)
         self.assertEqual(full["miss"], [])
+        ma20_hit = next(line for line in full["hits"] if "MA20" in line)
+        self.assertIn("收盘高于/等于 MA20", ma20_hit)
+        self.assertNotIn("刚站上 MA20", ma20_hit)
         # 无日线 → 只剩价格分，其余写成缺口
         no_tech = strength._launch_of({"change_pct": 9.0}, None)
         self.assertEqual(no_tech["points"], 1.0)
         self.assertEqual(len(no_tech["miss"]), 10)
+        self.assertTrue(all("缺数据" in m and "未达" not in m for m in no_tech["miss"]))
+        self.assertIn("量能：量能突变 rv20 1.00（未达）", strength._launch_of({}, {"rv20": 1})["miss"])
         # 形态走坏（已远离 MA20、跌破 MA60、收在低位、MACD 柱为负）→ 量能救不回来
         broken = strength._launch_of(
             {"change_pct": 1.0},
@@ -833,7 +890,7 @@ class TestJudgmentLayer(unittest.TestCase):
             strength._space_of("600001", streak=5)["label"], strength.SPACE_NARROW
         )
         self.assertEqual(
-            strength._space_of("600001", streak=4)["label"], strength.SPACE_ROOMY
+            strength._space_of("600001", streak=4, excess3=12.0)["label"], strength.SPACE_ROOMY
         )
         self.assertEqual(
             strength._space_of("600001", excess10=100.0)["label"], strength.SPACE_TIGHT
@@ -901,6 +958,51 @@ class TestJudgmentLayer(unittest.TestCase):
         action, why = strength._action_for(strength.STAGE_LEAD, roomy, None)
         self.assertEqual((action, why), (strength.ACTION_DIP, []))
 
+    def test_missing_tech_and_falling_stock_requires_verification(self):
+        candidate = {
+            "code": "600001",
+            "name": "缺日线下跌股",
+            "price": 10.0,
+            "change_pct": -2.0,
+            "ret3": -1.0,
+            "ret5": -3.0,
+            "ret10": -4.0,
+            "ret60": -5.0,
+            "vol_ratio": 1.0,
+            "turnover": 3.0,
+            "amount": 1e8,
+            "sources": [],
+        }
+
+        ranked = strength.rank_stocks([candidate])[0]
+
+        self.assertEqual(ranked["action"], strength.ACTION_VERIFY)
+        self.assertTrue(any("技术指标缺失" in note for note in ranked["action_notes"]))
+        self.assertIsNone(ranked["tech"])
+
+        strong_but_falling = {
+            **candidate,
+            "ret3": 10.0,
+            "ret5": 20.0,
+            "ret10": 25.0,
+        }
+        chased = strength.rank_stocks(
+            [strong_but_falling],
+            benchmark=dict(_BENCHMARK),
+            regime=strength.REGIME_BROAD,
+        )[0]
+        self.assertEqual(chased["action"], strength.ACTION_VERIFY)
+        self.assertNotIn("可执行追高", "".join(chased["action_notes"]))
+        partial = strength.rank_stocks(
+            [candidate], tech_by_code={"600001": {"adx": 32, "vs_ma5_pct": 3.0}}
+        )[0]
+        self.assertEqual(partial["action"], strength.ACTION_VERIFY)
+        self.assertEqual(partial["pullback"]["state"], strength.PULLBACK_UNKNOWN)
+        risk = strength.rank_stocks(
+            [candidate], tech_by_code={"600001": {"vs_ma5_pct": -1.0}}
+        )[0]
+        self.assertEqual(risk["action"], strength.ACTION_SKIP)
+
     def test_pullback_states_are_technical_only(self):
         # 未回落 → 不给该字段
         self.assertIsNone(strength._pullback_of(2.0, 5.0, _tech()))
@@ -924,7 +1026,7 @@ class TestJudgmentLayer(unittest.TestCase):
         )
         # 技术面缺口：不硬判缩量
         gap = strength._pullback_of(-3.0, -2.0, None)
-        self.assertEqual(gap["state"], strength.PULLBACK_MIXED)
+        self.assertEqual(gap["state"], strength.PULLBACK_UNKNOWN)
         self.assertTrue(any("缺口" in line for line in gap["notes"]))
 
     def test_theme_fade_signals_and_risk(self):
@@ -1129,7 +1231,10 @@ class TestAnalyze(unittest.TestCase):
         self.assertNotIn("market", top["attribution"])
         for stock in payload["stocks"]:
             self.assertIn(stock["space"]["label"], (strength.SPACE_ROOMY, strength.SPACE_NARROW, strength.SPACE_TIGHT))
-            self.assertIn(stock["action"], (strength.ACTION_CHASE, strength.ACTION_DIP, strength.ACTION_SKIP))
+            self.assertIn(
+                stock["action"],
+                (strength.ACTION_CHASE, strength.ACTION_DIP, strength.ACTION_SKIP, strength.ACTION_VERIFY),
+            )
             self.assertTrue(stock["pullback"] is None or stock["pullback"]["state"] in (
                 strength.PULLBACK_SHRINK, strength.PULLBACK_MIXED, strength.PULLBACK_BROKEN
             ))
@@ -1162,6 +1267,96 @@ class TestAnalyze(unittest.TestCase):
         # meta 只留计数，不回显入参
         self.assertNotIn("max_stocks", payload["meta"])
         self.assertNotIn("turn_extra", payload["meta"])
+
+    def test_benchmark_date_gap_clears_only_excess_dependency(self):
+        style = {
+            "ok": True,
+            "as_of": "2026-10-15",
+            "benchmark_as_of": "2026-10-15",
+            "state": "均衡扩散",
+            "reasons": ["风格保持"],
+            "benchmark": dict(_BENCHMARK),
+        }
+        payload = strength.analyze(
+            board_rows={"concept": [_board("BK1", "题材", f109=5.0, f160=6.0)], "industry": []},
+            members_by_board={},
+            market_top_rows=[_stock("600001", "样本", f109=5.0, f160=6.0, f3=1.0)],
+            zt_rows=[],
+            style_payload=style,
+            tech_by_code={"600001": _tech()},
+            bottom_rows=[],
+        )
+
+        self.assertEqual(payload["market"]["benchmark"], {})
+        self.assertEqual(payload["market"]["benchmark_as_of"], "2026-10-15")
+        self.assertEqual(payload["market"]["style"]["state"], "均衡扩散")
+        self.assertIsNone(payload["stocks"][0]["excess5"])
+        self.assertIsNone(payload["stocks"][0]["space"]["label"])
+        self.assertEqual(payload["stocks"][0]["ret5"], 5.0)
+        self.assertTrue(any("基准日期缺口" in note for note in payload["notes"]))
+
+    def test_stock_quote_date_must_match_benchmark_and_technical_data(self):
+        payload = strength.analyze(
+            board_rows={"concept": [_board("BK1", "题材")], "industry": []},
+            members_by_board={},
+            market_top_rows=[
+                _stock("600001", "昨日", f109=5.0, f124=_TS - 86400),
+                _stock("600002", "当日", f109=6.0),
+            ],
+            zt_rows=[], bottom_rows=[],
+            style_payload={"as_of": _DAY, "benchmark": dict(_BENCHMARK)},
+            tech_by_code={"600001": _tech(), "600002": _tech()},
+        )
+        stocks = {row["code"]: row for row in payload["stocks"]}
+        self.assertEqual(stocks["600001"]["trade_date"], "2026-10-15")
+        self.assertEqual(stocks["600001"]["ret5"], 5.0)
+        self.assertIsNone(stocks["600001"]["excess5"])
+        self.assertIsNone(stocks["600001"]["tech"])
+        self.assertIsNotNone(stocks["600002"]["excess5"])
+        self.assertTrue(any("quote:600001" in err for err in payload["errors"]))
+
+    def test_unknown_benchmark_date_clears_excess_dependency(self):
+        payload = strength.analyze(
+            board_rows={"concept": [_board("BK1", "题材", f109=5.0, f160=6.0)], "industry": []},
+            members_by_board={},
+            market_top_rows=[_stock("600001", "样本", f109=5.0, f160=6.0, f3=1.0)],
+            zt_rows=[],
+            style_payload={"ok": True, "benchmark": dict(_BENCHMARK)},
+            tech_by_code={"600001": _tech()},
+            bottom_rows=[],
+        )
+        self.assertEqual(payload["market"]["benchmark"], {})
+        self.assertIsNone(payload["stocks"][0]["excess5"])
+        self.assertTrue(any("基准日未知" in note for note in payload["notes"]))
+
+    def test_bottom_only_payload_survives_and_reports_kline_coverage(self):
+        bottom = [
+            _stock("600001", "底部甲", f3=4.0, f127=5.0, f109=3.0, f160=4.0, f24=5.0, f10=3.0),
+            _stock("600002", "底部乙", f3=3.0, f127=4.0, f109=2.0, f160=3.0, f24=4.0, f10=2.0),
+            _stock("600003", "底部丙", f3=2.0, f127=3.0, f109=1.0, f160=2.0, f24=3.0, f10=1.6),
+        ]
+        with mock.patch.object(strength, "_BOTTOM_KLINE_LIMIT", 2), mock.patch.object(
+            strength, "_fetch_tech_map"
+        ) as fetch_tech:
+            payload = strength.analyze(
+                board_rows={"concept": [], "industry": []},
+                members_by_board={},
+                market_top_rows=[],
+                zt_rows=[],
+                style_payload={"ok": True, "state": "均衡扩散", "benchmark": {}},
+                tech_by_code={"600001": _tech()},
+                bottom_rows=bottom,
+            )
+
+        self.assertEqual([item["code"] for item in payload["bottom"]], ["600001", "600002", "600003"])
+        self.assertEqual(payload["meta"]["n_bottom_screened"], 3)
+        self.assertEqual(payload["meta"]["bottom_kline_budget"], 2)
+        self.assertEqual(payload["meta"]["n_bottom_kline_requested"], 1)
+        self.assertEqual(payload["quote_trade_date"], _DAY)
+        self.assertEqual(payload["bottom"][0]["trade_date"], _DAY)
+        self.assertEqual(payload["meta"]["n_bottom_kline"], 1)
+        self.assertEqual(payload["meta"]["n_bottom_kline_missing"], 1)
+        self.assertEqual(fetch_tech.call_args.args[0], ["600001", "600002"])
 
     def test_bottom_kline_budget_uses_volume_price_score_before_launch_flags(self):
         bottom = [

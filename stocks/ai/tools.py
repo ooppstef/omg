@@ -59,6 +59,7 @@ def _jsonable(obj: Any) -> Any:
             "change_percent": _jsonable(obj.change_percent),
             "amount": _jsonable(getattr(obj, "amount", None)),
             "as_of": _jsonable(getattr(obj, "as_of", None)),
+            **({"market": obj.market} if getattr(obj, "market", None) else {}),
         }
     try:
         import pandas as pd
@@ -194,7 +195,7 @@ def _tool_mood(args: dict) -> dict:
         item = dict(row)
         pools = item.pop("pools", None)
         if pools and pools.get("errors"):
-            item["errors"] = pools["errors"]
+            item["errors"] = item.get("errors", []) + pools["errors"]
         payload.append(item)
     return _ok(payload)
 
@@ -279,39 +280,57 @@ def _tool_leaders(args: dict) -> dict:
     top = _int_arg(args, "top", leaders.DEFAULT_TOP, leaders.MAX_TOP)
     with _quiet():
         data = leaders.analyze(theme=theme, top=top)
-    if not data.get("leaders"):
-        return _err("龙头分时数据不足")
+    # 问财名单已取得而日线全部缺失时，仍需保留原始名次和逐条缺口。
     return _ok(data)
 
 
-def _review_watchlist() -> dict:
-    """每轮日复盘只读一次名单和行情，供指数摘要与逐票分析共用。"""
-    from stocks import ths_quotes, ths_sync, watch_list
-    from stocks.stock_models import StockCurrentPrice
+def _watch_inputs():
+    """本轮固定名单，补查时沿用已成功的报价。"""
+    from stocks import ths_sync, watch_list
+    from stocks.universe import market_prefix
 
     symbols = ths_sync.fetch_self_stocks()
+    source = "同花顺 · 我的自选"
+    errors = []
     if symbols is None:
-        return {
-            "watch_source": "my_list.txt · # 自选",
-            "watchlist": watch_list.get_watch_list_current_price(print_result=False) or [],
-        }
+        source = "my_list.txt · # 自选"
+        symbols = []
+        for stock in watch_list.get_stock_list(watch_list.ListType.WATCH):
+            try:
+                market = stock.exchange or market_prefix(stock.code).upper()
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            symbols.append(f"{stock.code}.{market}")
+    return {"source": source, "symbols": symbols, "quotes": {}, "errors": errors}
 
-    quotes = ths_quotes.quotes(symbols) if symbols else {}
-    stocks, others = [], {}
+
+def _review_watchlist() -> dict:
+    """指数摘要和逐票分析共用同一份自选快照。"""
+    from stocks import ths_quotes
+
+    watch = shared(_watch_inputs)
+    symbols, quotes = watch["symbols"], watch["quotes"]
+    missing = [symbol for symbol in symbols if symbol not in quotes]
+    if missing:
+        quotes.update(ths_quotes.quotes(missing))
+    stocks, others, errors = [], {}, list(watch["errors"])
     for symbol in symbols:
-        code, _, market = symbol.partition(".")
+        market = symbol.rpartition(".")[2]
         row = quotes.get(symbol, {})
         if market in ths_quotes.STOCK_PREFIXES:
-            stocks.append(StockCurrentPrice(
-                code, row.get("name") or code, row.get("price"), row.get("pct"),
-                row.get("amount"), row.get("as_of"),
-            ))
+            if row.get("price") is None:
+                errors.append(f"{symbol} 行情缺失")
+                quotes.pop(symbol, None)
+            stocks.append(ths_quotes.stock_price(symbol, row))
         else:
             others[symbol] = row or None
     return {
-        "watch_source": "同花顺 · 我的自选",
+        "watch_source": watch["source"],
+        "quote_source": "腾讯行情",
         "watchlist": stocks,
         "other_instruments": others,
+        "errors": errors,
     }
 
 
@@ -341,6 +360,7 @@ def _tool_list(_args: dict) -> dict:
         try:
             if review_data.active():
                 watch = shared(_review_watchlist)
+                errors.extend(watch.get("errors", []))
             else:
                 watch = {"watchlist": watch_list.get_watch_list_current_price(print_result=False) or []}
         except Exception as e:
@@ -414,6 +434,7 @@ def _tool_watch_advice(args: dict) -> dict:
         return _err("自选取证失败")
     if watch is not None:
         data["watch_source"] = watch["watch_source"]
+        data["quote_source"] = watch["quote_source"]
     # 空自选也返回 ok，由模型在「自选操作建议」写明缺口
     return _ok(data)
 
@@ -534,14 +555,7 @@ def clear_tool_cache() -> None:
 
 def complete(result: dict) -> bool:
     """只缓存完整成功结果；带 errors 的降级快照不冻住，便于下轮重试。"""
-    if not result.get("ok"):
-        return False
-    data = result.get("data")
-    if isinstance(data, dict) and data.get("errors"):
-        return False
-    if isinstance(data, list) and any(isinstance(row, dict) and row.get("errors") for row in data):
-        return False
-    return True
+    return bool(result.get("ok")) and not review_data.has_errors(result.get("data"))
 
 
 def call(name: str, args: dict | None = None) -> dict:
@@ -663,7 +677,7 @@ def schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "crowd",
-                "description": "行业交易份额的近3年历史分位；只作拥挤风险上下文，不是反转概率",
+                "description": "行业交易份额在实际历史区间的分位，附起止日与样本数，仅作拥挤风险参考",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -718,7 +732,8 @@ def schemas() -> list[dict]:
                     "+ 个股强度榜（3/5/10/60日涨幅、量比、相对沪深300 超额、日线技术面、剩余空间 space、回落性质 pullback、操作口径 action）"
                     "+ 底部启动榜 bottom（位置还低 + 当日/3日转强 + 放量 + 启动标志 launch + 主力净流入，字段同个股榜）"
                     "+ 主题线退潮迹象 s_risk / fade_signals。score / turn_score 是同一截面内的分位（0~100），描述性标签非预测概率；"
-                    "space（异动口径近似 + 连板高度）与 action（低吸/追高/不参与）是规则映射，非建议、不给点位；报价交易日见 quote_trade_date"
+                    "space（内部估算）与 action（低吸/追高/不参与/待核实）是规则映射，非建议、不给点位；"
+                    "交易日见 quote_trade_date，启动榜日线覆盖见 meta，缺数据不等同条件未达"
                 ),
                 "parameters": {
                     "type": "object",
@@ -757,9 +772,9 @@ def schemas() -> list[dict]:
                 "name": "leaders",
                 "description": (
                     "主线龙头的当日分时体检（S 点/退潮前置信号）：问财取近 10 日涨幅前 N 的题材股，"
-                    "再用新浪日线补当日开/高/低/收，逐只算最大涨幅、收盘涨幅、回落 pp、是否触板后开板；"
-                    "输出 stage=未触发/S点预警/S点确认（分时）。补的是收盘 breadth 看不到的"
-                    "“龙头当涨不涨、带头杀跌、板块大量开板”。stage/score 是规则标签，不是预测。"
+                    "用新浪日线计算最大涨幅、收盘涨幅和回落 pp，触板开板为近似推断。"
+                    "保留问财原始名次和缺失名单，按计划人数计算扩散比例。"
+                    "summary.stage 为未触发、S点预警、S点确认（分时）或数据缺口。"
                 ),
                 "parameters": {
                     "type": "object",

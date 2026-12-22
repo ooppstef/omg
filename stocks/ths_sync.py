@@ -378,6 +378,14 @@ def list_groups() -> list[dict[str, Any]]:
     return _load_watchlist()["groups"]
 
 
+def list_display_groups() -> list[dict[str, Any]]:
+    """返回当前账号可展示的分组；缓存过期或账号变化时不暴露旧数据。"""
+    data = _load_watchlist()
+    if _needs_refresh(data, _settings()):
+        return []
+    return data["groups"]
+
+
 def _save_remote_groups(
     data: dict[str, Any], remote: list[dict[str, Any]], account_key: str
 ) -> list[dict[str, Any]]:
@@ -491,6 +499,18 @@ def add_symbols_with_count(
         return groups, len(set(added).intersection(confirmed))
 
 
+def _confirm_symbols(
+    groups: list[dict[str, Any]], group_id: str, symbols: list[str], selected: bool, error: str
+) -> None:
+    group = _find_group(groups, group_id)
+    if group and all((symbol in group["symbols"]) == selected for symbol in symbols):
+        return
+    data = _load_watchlist()
+    data["cache_stale"] = True
+    _save_watchlist(**data)
+    raise THSSyncError(error)
+
+
 def update_symbol_groups(symbol: str, changes: dict[str, bool]) -> list[dict[str, Any]]:
     """只修改用户勾选发生变化的云端分组。先确认所有新增，再执行移除。"""
     symbol = _normalize_symbol(symbol)
@@ -511,16 +531,17 @@ def update_symbol_groups(symbol: str, changes: dict[str, bool]) -> list[dict[str
         if additions:
             groups = _apply_operations(data, settings, *additions)
             for group_id, selected in changes.items():
-                if selected and symbol not in _require_group(groups, group_id)["symbols"]:
-                    raise THSSyncError("同花顺未确认全部新增，未执行移除，请同步自选后核对")
+                if selected:
+                    _confirm_symbols(groups, group_id, [symbol], True,
+                                     "同花顺未确认全部新增，未执行移除，请同步自选后核对")
             if not removals:
                 return groups
             data = _load_watchlist()
 
         groups = _apply_operations(data, settings, *removals)
         for group_id, selected in changes.items():
-            if (symbol in _require_group(groups, group_id)["symbols"]) != selected:
-                raise THSSyncError("同花顺未确认全部分组变更，请同步自选后核对")
+            _confirm_symbols(groups, group_id, [symbol], selected,
+                             "同花顺未确认全部分组变更，请同步自选后核对")
         return groups
 
 
@@ -533,8 +554,10 @@ def remove_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:
         removed = [symbol for symbol in group["symbols"] if symbol in normalized]
         if not removed:
             return list_groups()
-        return _apply_operations(
+        groups = _apply_operations(
             data,
             settings,
             {"type": "remove_items", "group": group["ths_id"], "symbols": removed},
         )
+        _confirm_symbols(groups, group["id"], removed, False, "同花顺未确认全部移除，请同步后核对")
+        return groups

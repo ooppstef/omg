@@ -107,6 +107,17 @@ def _parse_quotes(text):
     return result
 
 
+def stock_price(symbol, row):
+    """将腾讯报价和同花顺证券标识一起转换成项目的个股行情。"""
+    from stocks.stock_models import StockCurrentPrice
+
+    code, _, market = symbol.partition(".")
+    return StockCurrentPrice(
+        code, row.get("name") or code, row.get("price"), row.get("pct"),
+        row.get("amount"), row.get("as_of"), market=STOCK_PREFIXES[market].upper(),
+    )
+
+
 def quotes(symbols):
     """每批只查询公开证券标识。缺失的指数等保留原始符号，不猜名称和行情。"""
     mapping = {symbol: _secid(symbol) for symbol in symbols}

@@ -83,7 +83,8 @@ def percentile_rank(value: float, history: pd.Series) -> Optional[float]:
 def crowding_from_shares(share: pd.Series, as_of=None) -> dict:
     """
     share: index 为交易日，值为日份额。
-    返回: available, share, share_5d, crowd_pct, history_days
+    返回: available, share, share_5d, crowd_pct, history_days，
+    以及实际分位历史区间 history_start/history_end 和样本数 history_samples。
     """
     empty = {
         "available": False,
@@ -91,6 +92,9 @@ def crowding_from_shares(share: pd.Series, as_of=None) -> dict:
         "share_5d": None,
         "crowd_pct": None,
         "history_days": 0,
+        "history_start": None,
+        "history_end": None,
+        "history_samples": 0,
     }
     if share is None or share.empty:
         return empty
@@ -120,23 +124,17 @@ def crowding_from_shares(share: pd.Series, as_of=None) -> dict:
 
     window = share_5d.dropna().iloc[-LOOKBACK_DAYS:]
     # 分位历史不含当日；有效历史样本须 ≥ MIN_HISTORY_DAYS
-    hist = window.iloc[:-1] if len(window) > 1 else window.iloc[0:0]
-    if len(hist) < MIN_HISTORY_DAYS:
-        return {
-            "available": False,
-            "share": today_share,
-            "share_5d": float(today_5d),
-            "crowd_pct": None,
-            "history_days": len(hist),
-        }
-
-    pct = percentile_rank(float(today_5d), hist)
+    hist = window.iloc[:-1]
+    pct = percentile_rank(float(today_5d), hist) if len(hist) >= MIN_HISTORY_DAYS else None
     return {
         "available": pct is not None,
         "share": today_share,
         "share_5d": float(today_5d),
         "crowd_pct": None if pct is None else round(pct, 1),
         "history_days": len(hist),
+        "history_start": hist.index[0].strftime("%Y-%m-%d") if not hist.empty else None,
+        "history_end": hist.index[-1].strftime("%Y-%m-%d") if not hist.empty else None,
+        "history_samples": len(hist),
     }
 
 
@@ -385,6 +383,9 @@ def compute_board_crowding(
             "share_5d": None,
             "crowd_pct": None,
             "history_days": 0,
+            "history_start": None,
+            "history_end": None,
+            "history_samples": 0,
             "amount_source": None,
         }
     board_amt = frame.set_index("trade_date")["amount"].sort_index()
@@ -427,17 +428,7 @@ def _fetch_concept_top_stocks(index_code: str, top_n: int = 3) -> list:
     """代表股：东财成分股中按当日成交额优先，其次涨跌幅；排除 ST / 北交所。"""
     constituents = _fetch_em_constituents(index_code)
     if not constituents:
-        # 兜底：若有 ths_code 场景外单独调用时，尝试同花顺成分
-        try:
-            df = shared(adata.stock.info.concept_constituent_ths, index_code=index_code)
-        except Exception:
-            return []
-        if df is None or df.empty or "stock_code" not in df.columns:
-            return []
-        constituents = [
-            (str(r.get("stock_code", "")).strip(), str(r.get("short_name", "") or ""))
-            for _, r in df.iterrows()
-        ]
+        return []
 
     name_by_code = {}
     codes = []
@@ -458,7 +449,7 @@ def _fetch_concept_top_stocks(index_code: str, top_n: int = 3) -> list:
             for _, row in quote.iterrows():
                 code = str(row.get("stock_code", "")).strip()
                 name = str(row.get("short_name", "") or name_by_code.get(code, ""))
-                if "ST" in name.upper():
+                if code not in name_by_code or "ST" in name.upper():
                     continue
                 amount = finite_float(row.get("amount"))
                 amount = amount if amount is not None and amount > 0 else 0.0
@@ -468,24 +459,23 @@ def _fetch_concept_top_stocks(index_code: str, top_n: int = 3) -> list:
                 quote_date = pd.to_datetime(
                     row.get("trade_date"), errors="coerce"
                 )
-                valid = price > 0 or amount > 0
+                if amount == 0 and (price == 0 or change_pct is None):
+                    continue
                 quote_map[code] = {
                     "code": code,
                     "name": name or name_by_code.get(code, code),
                     "amount": amount,
-                    "change_pct": change_pct if valid else None,
+                    "change_pct": change_pct,
                     "as_of": (
                         quote_date.strftime("%Y-%m-%d")
                         if pd.notna(quote_date)
                         else None
                     ),
-                    "valid": valid,
                 }
     except Exception:
         quote_map = {}
 
-    rows = list(quote_map.values())
-    valid_rows = [r for r in rows if r.get("valid")]
+    valid_rows = list(quote_map.values())
     if valid_rows:
         dated_rows = [r for r in valid_rows if r.get("as_of")]
         if dated_rows:
@@ -518,23 +508,7 @@ def _fetch_concept_top_stocks(index_code: str, top_n: int = 3) -> list:
             for r in valid_rows[:top_n]
         ]
 
-    fallback = []
-    for code in codes[: top_n * 3]:
-        name = name_by_code.get(code, code)
-        if "ST" in name.upper():
-            continue
-        fallback.append(
-            {
-                "code": code,
-                "name": name,
-                "amount": None,
-                "change_pct": None,
-                "as_of": None,
-            }
-        )
-        if len(fallback) >= top_n:
-            break
-    return fallback
+    return []
 
 
 def attach_top_stocks(rows: list, top_n: int = 3, workers: int = 8) -> list:
@@ -600,7 +574,7 @@ def scan_concept_crowding(top: int = 15, workers=None, exclude=None, top_stocks:
         print(f"无可用行业（原始 {len(industry_df)} 条）")
         return []
 
-    print(f"计算拥挤度（东财行业 {len(tasks)}，近3年分位）...")
+    print(f"计算拥挤度（东财行业 {len(tasks)}，实际历史区间分位）...")
     rows = []
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {
@@ -635,14 +609,27 @@ def _fmt_stocks(stocks: list) -> str:
     return "、".join(parts)
 
 
+def _fmt_history(row: dict) -> str:
+    start = row.get("history_start")
+    end = row.get("history_end")
+    samples = row.get("history_samples")
+    if samples is None:
+        samples = row.get("history_days", 0)
+    if start and end:
+        return f"{start}~{end}（{samples}个样本）"
+    if samples:
+        return f"区间未知（{samples}个样本）"
+    return "暂无历史区间"
+
+
 def print_crowding_table(rows: list) -> None:
     if not rows:
         print("无可用拥挤度结果")
         return
 
-    print(f"\n=== 行业交易拥挤度 Top{len(rows)}（东财行业 · 最长3年分位）===")
+    print(f"\n=== 行业交易拥挤度 Top{len(rows)}（东财行业 · 实际历史区间分位）===")
     print("说明: 额占比 = 该行业指数成交额 / (上证综指+深证综指成交额)。")
-    print("      拥挤分位 = 近5日额占比 在近3年历史中的百分位（100%=近3年新高）。")
+    print("      拥挤分位 = 近5日额占比 在实际历史区间中的百分位（100%=区间新高）。")
     print("      代表股 = 东财行业成分股中成交额最高的3只（无成交额时改按涨跌幅）。")
     print("      注: 东财历史K线不可用时，成交额序列用同名同花顺行业指数代理。\n")
 
@@ -651,12 +638,20 @@ def print_crowding_table(rows: list) -> None:
         share_pct = (r["share"] or 0) * 100
         share5_pct = (r["share_5d"] or 0) * 100
         crowd = r["crowd_pct"]
-        ath = " 近3年新高" if crowd is not None and crowd >= 99.95 else ""
+        ath = (
+            " 区间新高"
+            if crowd is not None
+            and crowd >= 99.95
+            and r.get("history_start")
+            and r.get("history_end")
+            else ""
+        )
         print(
             f"{i}. {name}  "
             f"拥挤 {crowd:.1f}%{ath}  "
             f"额占比 {share_pct:.2f}%  "
             f"5日额占比 {share5_pct:.2f}%  "
-            f"涨跌 {fmt_chg(r.get('change_pct'))}"
+            f"涨跌 {fmt_chg(r.get('change_pct'))}  "
+            f"历史 {_fmt_history(r)}"
         )
         print(f"   代表股: {_fmt_stocks(r.get('top_stocks') or [])}")

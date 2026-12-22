@@ -180,6 +180,16 @@ class TestLocalDataPaths(unittest.TestCase):
         self.assertEqual(sections["自选"], ["华虹公司"])
         self.assertEqual(sections["查看"], [])
 
+    def test_extract_section_lines_matches_parser_and_merges_repeated_sections(self):
+        content = (
+            "# 自选\n600519.SH\n# 段内注释\n"
+            "# 查看\n000001.SZ\n"
+            "# 自选\n300750.SZ\n"
+        )
+        expected = ["600519.SH", "300750.SZ"]
+        self.assertEqual(list_parser.parse_sections(content)["自选"], expected)
+        self.assertEqual(copy_watchlist.extract_section_lines(content, "自选"), expected)
+
     def test_copy_uses_initialized_repo_watchlist(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "my_list.txt"
@@ -194,6 +204,25 @@ class TestLocalDataPaths(unittest.TestCase):
 
             self.assertEqual(count, 0)
             self.assertEqual(target.read_text(encoding="utf-8"), "# 自选\n")
+
+    def test_copy_without_default_source_or_example_keeps_existing_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "my_list.txt"
+            example = Path(tmp) / "my_list.txt.example"
+            target = Path(tmp) / "target.txt"
+            original = "# 自选\n已有内容\n"
+            target.write_text(original, encoding="utf-8")
+            with (
+                patch("stocks.list_parser.my_list_path", return_value=source),
+                patch("stocks.list_parser.my_list_example_path", return_value=example),
+                patch("stocks.list_parser.initialize_my_list") as initialize,
+            ):
+                with self.assertRaisesRegex(FileNotFoundError, "源文件不存在"):
+                    copy_watchlist.sync_watchlist(target_path=target)
+
+            initialize.assert_not_called()
+            self.assertFalse(source.exists())
+            self.assertEqual(target.read_text(encoding="utf-8"), original)
 
     def test_copy_rejects_same_source_and_target(self):
         with tempfile.TemporaryDirectory() as tmp:

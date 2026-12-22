@@ -3,9 +3,10 @@ import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 
+from stocks import ths_quotes
 from stocks.ana import concept_history
 from stocks.review_data import shared
-from stocks.universe import A_SHARE_CODE_PREFIXES
+from stocks.universe import A_SHARE_CODE_PREFIXES, market_prefix
 from stocks.util import env_int, finite_float, recent_date
 
 # 常量配置
@@ -296,7 +297,7 @@ def _warming_volume_score(tail):
     }
 
 
-def stock_confirm(stock_df, expected_count=None):
+def stock_confirm(stock_df, expected_count=None, expected_date=None):
     """用领涨强度与全部有效成分股的上涨宽度确认板块承接力。"""
     empty = {
         "top5_avg_change_pct": 0.0,
@@ -336,11 +337,13 @@ def stock_confirm(stock_df, expected_count=None):
 
     expected = int(expected_count) if expected_count is not None else len(df)
     expected = max(expected, len(df))
-    coverage_ratio = len(df) / expected if expected > 0 else 0.0
-    date_available = quote_as_of is not None or not has_date_column
-    breadth_available = (
-        coverage_ratio >= CONSTITUENT_COVERAGE_GATE and date_available
-    )
+    coverage_ratio = len(df) / expected
+    if quote_as_of is None:
+        date_status = "provider_trade_date_unavailable" if has_date_column else "not_supplied"
+    elif expected_date and quote_as_of != expected_date:
+        date_status = "date_mismatch"
+    else:
+        date_status = "aligned_latest"
 
     df = df.sort_values("change_pct", ascending=False)
     top5 = df.head(5)
@@ -355,15 +358,9 @@ def stock_confirm(stock_df, expected_count=None):
         "positive_count": int((df["change_pct"] > 0).sum()),
         "expected_constituent_count": expected,
         "coverage_ratio": round(coverage_ratio, 3),
-        "breadth_available": breadth_available,
+        "breadth_available": coverage_ratio >= CONSTITUENT_COVERAGE_GATE and date_status == "aligned_latest",
         "as_of": quote_as_of,
-        "date_status": (
-            "aligned_latest"
-            if quote_as_of is not None
-            else "not_supplied"
-            if not has_date_column
-            else "provider_trade_date_unavailable"
-        ),
+        "date_status": date_status,
     }
 
 
@@ -561,40 +558,38 @@ def _fetch_concepts(all_concepts, start_date):
 
 
 def _get_stock_perf(stock_codes):
-    """批量获取个股实时表现。"""
+    """批量获取沪深 A 股公开报价，保留报价源提供的行情时间。"""
     if not stock_codes:
         return []
+
+    symbols = [f"{code}.{market_prefix(code).upper()}" for code in stock_codes]
+
     try:
-        df = adata.stock.market.list_market_current(stock_codes)
-        if df is None or df.empty:
-            return []
-        results = []
-        for _, row in df.iterrows():
-            chg = finite_float(row.get("change_pct"))
-            price = finite_float(row.get("price"))
-            if chg is None or price is None or price <= 0:
-                continue
-            trade_date = pd.to_datetime(
-                str(row.get("trade_date")), errors="coerce"
-            )
-            results.append({
-                "code": row["stock_code"],
-                "name": row["short_name"],
-                "change_pct": chg,
-                "price": price,
-                "as_of": (
-                    trade_date.strftime("%Y-%m-%d")
-                    if pd.notna(trade_date)
-                    else None
-                ),
-            })
-        return results
+        quote_map = ths_quotes.quotes(symbols) or {}
     except Exception as e:
-        print(f"获取实时行情失败: {e}")
+        print(f"获取公开行情失败: {e}")
         return []
 
+    results = []
+    for symbol in symbols:
+        quote = quote_map.get(symbol)
+        if not quote:
+            continue
+        chg = finite_float(quote.get("pct"))
+        price = finite_float(quote.get("price"))
+        if chg is None or price is None or price <= 0:
+            continue
+        results.append({
+            "code": symbol[:6],
+            "name": quote.get("name"),
+            "change_pct": chg,
+            "price": price,
+            "as_of": quote["as_of"][:10] if quote.get("as_of") else None,
+        })
+    return results
 
-def _fetch_stocks(code, top_n):
+
+def _fetch_stocks(code, top_n, expected_date=None):
     """获取单个概念的成分股确认信息。"""
     try:
         df = shared(adata.stock.info.concept_constituent_ths, index_code=code)
@@ -622,7 +617,7 @@ def _fetch_stocks(code, top_n):
         for perf in all_perfs
         if "ST" not in str(perf.get("name", "")).upper()
     ]
-    feat = stock_confirm(pd.DataFrame(perfs), expected_count=len(codes))
+    feat = stock_confirm(pd.DataFrame(perfs), expected_count=len(codes), expected_date=expected_date)
     if feat.get("as_of"):
         perfs = [
             perf for perf in perfs if perf.get("as_of") == feat["as_of"]
@@ -637,7 +632,7 @@ def _fetch_stocks_batch(candidates, top_n):
         return {}
 
     def fetch_one(c):
-        feat, tops = _fetch_stocks(c["code"], top_n)
+        feat, tops = _fetch_stocks(c["code"], top_n, c["as_of"])
         return c["code"], {"feat": feat, "tops": tops}
 
     loaded = {}
@@ -690,7 +685,9 @@ def _reason(group, pull_res, warm_res, feat, hot_row):
     breadth_available = bool(feat.get("breadth_available"))
 
     if group == "回流优先":
-        if pull_res.get("reengage"):
+        if not breadth_available:
+            lead = "板块前强后调"
+        elif pull_res.get("reengage"):
             lead = "前强回踩，承接恢复"
         elif float(pull_res.get("recent_amount_ratio", 1.0) or 1.0) < 0.95:
             lead = "前强后调，缩量企稳"
@@ -704,11 +701,9 @@ def _reason(group, pull_res, warm_res, feat, hot_row):
             parts.append("末日承接回升")
         elif hot_rank:
             parts.append(f"热榜第{int(hot_rank)}")
-        if not breadth_available:
-            parts.append("成分覆盖不足")
-        elif pos >= 0.8:
+        if breadth_available and pos >= 0.8:
             parts.append(f"成分翻红{pos * 100:.0f}%，领涨均值{_fmt_signed(top5_avg)}%")
-        elif pos >= 0.4:
+        elif breadth_available and pos >= 0.4:
             parts.append(f"成分翻红{pos * 100:.0f}%")
     elif group == "升温接力":
         if warm_res.get("expanding"):
@@ -718,16 +713,16 @@ def _reason(group, pull_res, warm_res, feat, hot_row):
 
         parts.append(f"强度抬升{_fmt_signed(warm_res.get('slope', 0.0))}")
         parts.append(f"末日量能比{_fmt_ratio(max(warm_res.get('latest_vs_median', 1.0), warm_res.get('latest_vs_first', 1.0)))}")
-        if not breadth_available:
-            parts.append("成分覆盖不足")
-        elif pos >= 0.6:
+        if breadth_available and pos >= 0.6:
             parts.append(f"成分翻红{pos * 100:.0f}%")
-        elif top5_avg:
+        elif breadth_available and top5_avg:
             parts.append(f"领涨Top5均值{_fmt_signed(top5_avg)}%")
         if hot_rank:
             parts.append(f"热榜第{int(hot_rank)}")
     else:
-        if pull_res.get("was_strong"):
+        if not breadth_available:
+            lead = "当前可用分项未达入组门槛"
+        elif pull_res.get("was_strong"):
             if pull_res.get("weak_expansion"):
                 lead = "前强基础仍在，但放量修复不足"
             elif float(pull_res.get("recent_mean", 0.0) or 0.0) < -0.6:
@@ -741,13 +736,19 @@ def _reason(group, pull_res, warm_res, feat, hot_row):
         parts.append(f"量能比{_fmt_ratio(pull_res.get('recent_amount_ratio', 1.0))}")
         if hot_rank:
             parts.append(f"热榜第{int(hot_rank)}")
-        if not breadth_available:
-            parts.append("成分覆盖不足")
-        elif pos >= 0.6:
+        if breadth_available and pos >= 0.6:
             parts.append(f"成分翻红{pos * 100:.0f}%")
-        elif top5_avg:
+        elif breadth_available and top5_avg:
             parts.append(f"领涨Top5均值{_fmt_signed(top5_avg)}%")
 
+    if not breadth_available:
+        if feat.get("date_status") == "date_mismatch":
+            gap = f"行情日 {feat['as_of']} 与板块日期不一致"
+        elif not feat.get("as_of"):
+            gap = "缺少同日行情"
+        else:
+            gap = f"覆盖率 {feat['coverage_ratio']:.1%}"
+        parts.insert(0, f"成分确认不可用（{gap}，该项满分 20 分）")
     return f"{lead}；" + "，".join(parts[:4])
 
 
@@ -849,7 +850,7 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
             "concept_code": cd.get("concept_code"),
             "code": cd["index_code"],
             "hot_row": hot_row,
-            "as_of": str(sdf.iloc[-1]["trade_date"])[:10],
+            "as_of": str(clean.iloc[-1]["trade_date"])[:10],
             "pull": pull, "warm": warm,
             "pr": _pullback_score(pull, hot_row, empty_feat),
             "wr": _warming_score(warm, hot_row, empty_feat),
@@ -866,7 +867,7 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
     for p in pending:
         sc = stock_map.get(p["code"])
         feat = sc["feat"] if sc else empty_feat
-        tops = sc["tops"] if sc else []
+        tops = sc["tops"] if feat["breadth_available"] else []
 
         pr = _pullback_score(p["pull"], p["hot_row"], feat) if sc else p["pr"]
         wr = _warming_score(p["warm"], p["hot_row"], feat) if sc else p["wr"]

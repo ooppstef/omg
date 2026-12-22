@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -6,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from stocks import review_html
+from stocks import review_checks, review_html
 from stocks.ai import chat as ai_chat
 
 
@@ -149,6 +150,28 @@ class TestReviewHTML(unittest.TestCase):
                 review_html.should_deliver("## 结论\n" + "很长的复盘内容。" * 40)
             )
 
+    def test_render_cli_reads_daily_market_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = root / "review.md"
+            body.write_text("## 近期强势\n- 688489 三未信安 3 日偏离 +28.1pp", encoding="utf-8")
+            market = root / "market.json"
+            market.write_text(json.dumps({"strength": {"ok": True, "data": {
+                "quote_trade_date": "2026-12-22",
+                "stocks": [{"code": "688489", "name": "三未信安", "market": "SH",
+                            "trade_date": "2026-12-22", "excess3": 20.52}],
+            }}}), encoding="utf-8")
+            output = root / "review.html"
+            result = subprocess.run([
+                sys.executable, "scripts/render_daily_review.py", str(body),
+                "--evidence", str(market), "--output", str(output), "--no-archive",
+            ], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rendered = output.read_text(encoding="utf-8")
+            self.assertIn("数据日 2026-12-22", rendered)
+            self.assertIn("数据缺口（688489", rendered)
+            self.assertNotIn("28.1pp", rendered)
+
     def test_render_cli_writes_work_copy(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -194,6 +217,68 @@ class TestChatHTMLReview(unittest.TestCase):
                 if message.get("role") == "system"
             )
         )
+
+    def test_review_data_date_prefers_strength_quote_date(self):
+        messages = [
+            {"role": "user", "content": "今日复盘"},
+            {"role": "tool", "tool_call_id": "daily_market", "content": json.dumps({
+                "list": {"data": {"as_of": "2026-12-18"}},
+                "strength": {"data": {"quote_trade_date": "2026-12-21"}},
+            })},
+        ]
+        self.assertEqual(review_checks.data_day(ai_chat._review_evidence(messages)), "2026-12-21")
+
+    def test_deliver_uses_only_current_turn_market_date(self):
+        answer = "## 结论\n" + "内容。" * 100
+        messages = [
+            {"role": "user", "content": "上一份复盘"},
+            {"role": "tool", "tool_call_id": "daily_market", "content": json.dumps({
+                "strength": {"data": {"quote_trade_date": "2026-12-22"}}
+            })},
+            {"role": "user", "content": "12 月 21 日复盘"},
+            {"role": "tool", "tool_call_id": "daily_market", "content": json.dumps({
+                "mood": {"data": [{"trade_date": "2026-12-21", "target_trade_date": "2026-12-22"}]}
+            })},
+        ]
+        with patch("stocks.review_html.deliver", return_value="/tmp/review.html") as deliver:
+            path = ai_chat._deliver_html_review(answer, messages)
+        self.assertEqual(path, "/tmp/review.html")
+        self.assertEqual(deliver.call_args.kwargs["data_date"].isoformat(), "2026-12-21")
+
+        with patch("stocks.review_html.deliver") as deliver:
+            self.assertIsNone(ai_chat._deliver_html_review(answer, messages + [{"role": "user"}]))
+            deliver.assert_not_called()
+
+    def test_deliver_checks_supplemental_leaders_and_preserves_adjacent_rows(self):
+        day = "2026-12-21"
+        messages = [
+            {"role": "user", "content": "每日复盘"},
+            {"role": "tool", "tool_call_id": "daily_market", "content": json.dumps({
+                "strength": {"data": {"quote_trade_date": day}}
+            })},
+            {"role": "assistant", "tool_calls": [{"id": "pool", "function": {"name": "leaders"}}]},
+            {"role": "tool", "tool_call_id": "pool", "content": json.dumps({
+                "ok": True, "data": {"leaders": [
+                    {"code": "300473", "name": "德尔股份", "trade_date": day, "max_gain": 7.48},
+                    {"code": "300258", "name": "精锻科技", "trade_date": day, "max_gain": 2.5},
+                ]}
+            })},
+        ]
+        body = minimal_body().replace("head</header>", "数据日 2026.12.22 星期二</header>").replace(
+            "<h2>themes</h2>", "<p>精锻科技 <b>300473</b>：最高 +7.48%；精锻科技 300258：最高 +2.50%。</p>"
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch("stocks.db.base_names", return_value={}):
+            result = review_html.deliver(
+                body, title="数据日 2026-12-22", data_date=day, output=Path(tmp) / "review.html",
+                desktop=tmp, run_date="2026-12-22", evidence=ai_chat._review_evidence(messages),
+            )
+            rendered = result.read_text(encoding="utf-8")
+            self.assertEqual(result.name, "2026_12_21_复盘.html")
+            self.assertIn("数据日 2026-12-21 星期一", rendered)
+            self.assertNotIn("数据日 2026-12-22", rendered)
+            self.assertNotIn("精锻科技 <b>300473", rendered)
+            self.assertIn("数据缺口（300473", rendered)
+            self.assertIn("精锻科技 300258：最高 +2.50%", rendered)
 
     @patch("stocks.ai.chat._deliver_html_review", return_value="/tmp/review.html")
     @patch("stocks.ai.chat.ask_once", return_value="## 结论\n" + "内容。" * 100)

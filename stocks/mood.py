@@ -6,13 +6,14 @@ import datetime
 import json
 import math
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from stocks import paths, review_data
+from stocks.quote import is_valid_trade_row
 from stocks.util import env_int, finite_float, force_direct_http, recent_date
 
 STATE_ICE = "冰点"
@@ -106,6 +107,13 @@ def compute_mood_metrics(
     dt_rows: list[dict],
     prev_rows: list[dict],
 ) -> dict[str, Any]:
+    # 四池统一按真实交易行清洗：停牌占位（零成交额/非正价格/近 -100%）
+    # 不计入家数、连板梯队或溢价；价格与成交额正常的平盘记录保留。
+    zt_rows = [row for row in zt_rows if is_valid_trade_row(row)]
+    zb_rows = [row for row in zb_rows if is_valid_trade_row(row)]
+    dt_rows = [row for row in dt_rows if is_valid_trade_row(row)]
+    prev_rows = [row for row in prev_rows if is_valid_trade_row(row)]
+
     limit_up = len(zt_rows)
     zhaban = len(zb_rows)
     limit_down = len(dt_rows)
@@ -327,7 +335,7 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
     n = days if days is not None else env_int("OMG_MOOD_DAYS", DEFAULT_DAYS)
     candidates = _recent_calendar_dates(n)
     rows: list[dict[str, Any]] = []
-    error_days = 0
+    failed = {}
 
     # 日复盘只落盘已结束且四池均请求成功的交易日。当天和缺失日下次重拉。
     today = recent_date(0).replace("-", "")
@@ -339,33 +347,32 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
         except (OSError, ValueError):
             pass
 
-    updated = {}
+    updated = False
     # 按日倒查，凑足样本即停。
     for d in candidates:
         if len(rows) >= n:
             break
         pools = cache.get(d) or fetch_pools_for_date(d)
         errors = pools.get("errors", [])
-        if any(e.split(":", 1)[0] in {"zt", "zb", "dt"} for e in errors):
-            error_days += 1
-            continue
-        if not (pools["zt"] or pools["zb"] or pools["dt"] or pools["prev"]):
+        day = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+        if any(e.split(":", 1)[0] in {"zt", "zb", "dt"} for e in errors) or not (
+            pools["zt"] or pools["zb"] or pools["dt"] or pools["prev"]
+        ):
             if errors:
-                error_days += 1
+                failed[day] = errors
             continue
         metrics = compute_mood_metrics(
             pools["zt"], pools["zb"], pools["dt"], pools["prev"]
         )
         if not metrics.get("ok"):
             continue
-        if cache_path and d < today and not errors:
-            updated[d] = pools
+        if cache_path and d < today and not errors and d not in cache:
+            cache[d] = pools
+            updated = True
         state, reasons = classify_mood(metrics)
         rows.append(
             {
-                "trade_date": date.fromisoformat(
-                    f"{d[:4]}-{d[4:6]}-{d[6:8]}"
-                ).isoformat(),
+                "trade_date": day,
                 "metrics": metrics,
                 "state": state,
                 "reasons": reasons,
@@ -373,15 +380,24 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
             }
         )
 
-    if cache_path and updated.keys() - cache.keys():
+    if cache_path and updated:
         try:
-            cache_path.write_text(json.dumps(updated, ensure_ascii=False, default=str), encoding="utf-8")
+            cache_path.write_text(
+                json.dumps(cache, ensure_ascii=False, default=str),
+                encoding="utf-8",
+            )
         except OSError:
             pass
     rows.sort(key=lambda r: r["trade_date"])
-    if error_days and len(rows) < n:
-        print(f"警告: {error_days} 个交易日四池请求失败，仅得到 {len(rows)}/{n} 日")
-    elif len(rows) < n:
+    if failed:
+        details = [f"{day} {','.join(errors)}" for day, errors in failed.items()]
+        print(f"警告: 情绪池请求失败 {'、'.join(details)}")
+        if rows:
+            latest = rows[-1]
+            latest["errors"] = details
+            if max(failed) > latest["trade_date"]:
+                latest["target_trade_date"] = max(failed)
+    if len(rows) < n:
         print(f"提示: 仅得到 {len(rows)}/{n} 个有效交易日情绪样本")
     return rows
 
@@ -419,7 +435,7 @@ def print_mood_report(history: list[dict[str, Any]]) -> None:
     # 连板梯队摘要
     zt = latest.get("pools", {}).get("zt") or []
     ladder: dict[int, int] = {}
-    for row in zt:
+    for row in filter(is_valid_trade_row, zt):
         b = _board_count(row, "连板数")
         if b is None:
             continue

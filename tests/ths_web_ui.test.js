@@ -100,6 +100,31 @@ test("全市场概况独立于分组，手动刷新更新成交额，缺数据�
   assert.equal(page.find("#stock-rows").children.length, 1);
 });
 
+test("旧市场概况响应不能覆盖较新的响应", async () => {
+  const snapshot = { up: 4200, flat: 82, down: 987, as_of: "2026-12-21T14:59:00+08:00" };
+  const pending = [];
+  let requests = 0;
+  const page = await workbench({
+    market: () => {
+      requests += 1;
+      if (requests === 1) return { ...snapshot, amount: 1368e9 };
+      return new Promise(resolve => pending.push(resolve));
+    },
+  });
+  assert.equal(requests, 1);
+
+  page.find("#reload-quotes").fire("click");
+  page.find("#reload-quotes").fire("click");
+  assert.equal(pending.length, 2);
+  pending[1]({ ...snapshot, amount: 920e9 });
+  await new Promise(setImmediate);
+  assert.equal(page.find("#market-amount").textContent, "9200 亿");
+
+  pending[0]({ ...snapshot, amount: 1368e9 });
+  await new Promise(setImmediate);
+  assert.equal(page.find("#market-amount").textContent, "9200 亿");
+});
+
 test("写入失败后切换云端分组仍禁止编辑，刷新成功后恢复", async () => {
   const page = await workbench({
     mutate: async (url) => url === "/api/refresh"

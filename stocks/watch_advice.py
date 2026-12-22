@@ -10,12 +10,14 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from stocks.quote import clean_numeric, parse_date_series
+from stocks.universe import A_SHARE_CODE_PREFIXES, market_prefix as _sina_market_prefix
 from stocks.review_data import shared
 from stocks.util import finite_float, recent_date
 
 MAX_WATCH = 30
 # 足够覆盖 MA60 / MACD 预热
 _KLINE_LOOKBACK_DAYS = 180
+_MIN_BARS = 30
 _TZ = ZoneInfo("Asia/Shanghai")
 
 _TECH_FIELDS = (
@@ -107,7 +109,7 @@ def _vol_stance(rel_vol: float | None) -> str | None:
 def _tech_snapshot(df: pd.DataFrame) -> dict[str, Any]:
     from stocks.filter.indicator import compute_all
 
-    if df is None or df.empty or len(df) < 30:
+    if df is None or len(df) < _MIN_BARS:
         raise ValueError("K 线不足，无法计算指标")
     out = compute_all(df)
     last = out.iloc[-1]
@@ -132,14 +134,6 @@ def _tech_snapshot(df: pd.DataFrame) -> dict[str, Any]:
     snap["amount"] = finite_float(last.get("amount"))
     snap["vol_stance"] = _vol_stance(snap.get("rel_vol"))
     return snap
-
-
-def _sina_market_prefix(code: str) -> str:
-    """A 股代码 -> 新浪日线市场前缀（sh/sz）。"""
-    c = str(code).strip()
-    if c.startswith(("5", "6", "9")):
-        return "sh"
-    return "sz"
 
 
 def _df_from_ak_daily(df: pd.DataFrame, code: str) -> pd.DataFrame:
@@ -227,79 +221,44 @@ def _fetch_kline_local(code: str, *, start: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-_MIN_BARS = 30
-
-
 def _fetch_tech_for_code(code: str, *, start: str) -> tuple[Optional[dict], Optional[str]]:
-    """拉取日线并算技术快照。优先新浪，其次本地库；adata/东财 his 作末选。"""
-    errors: list[str] = []
-    # (source, frame) 按优先级尝试；不足 _MIN_BARS 的源会继续往后试
-    ordered: list[tuple[str, pd.DataFrame]] = []
-
+    """新浪日线不足时，沪深 A 股可依次使用本地库和 adata。"""
     try:
-        ak_df = shared(_fetch_kline_akshare, code, start=start)
-        if ak_df is None or ak_df.empty:
-            errors.append("akshare:empty")
-        else:
-            ordered.append(("akshare", ak_df))
-            if len(ak_df) < _MIN_BARS:
-                errors.append(f"akshare:short:{len(ak_df)}")
+        market = _sina_market_prefix(code)
+    except ValueError as exc:
+        return None, f"kline:unsupported:{exc}"
+
+    source = "akshare"
+    try:
+        frame = shared(_fetch_kline_akshare, code, start=start)
+        issue = "empty" if frame is None or frame.empty else f"short:{len(frame)}"
     except Exception as exc:
-        errors.append(f"akshare:{type(exc).__name__}")
+        frame = None
+        issue = type(exc).__name__
 
-    need_more = not ordered or len(ordered[0][1]) < _MIN_BARS
-    if need_more:
-        local = _fetch_kline_local(code, start=start)
-        if local is None or local.empty:
-            errors.append("local:empty")
-        else:
-            ordered.append(("local_db", local))
-            if len(local) < _MIN_BARS:
-                errors.append(f"local:short:{len(local)}")
-
-    need_more = not any(len(df) >= _MIN_BARS for _, df in ordered)
-    if need_more:
-        try:
+    if frame is None or len(frame) < _MIN_BARS:
+        # 本地库和 adata 都走 filter 的沪深 A 股清洗，无法补齐北交所。
+        if not code.startswith(A_SHARE_CODE_PREFIXES):
+            return None, f"kline:{market}:akshare:{issue}，备用日线源不支持该市场"
+        source = "local_db"
+        frame = _fetch_kline_local(code, start=start)
+        if len(frame) < _MIN_BARS:
             from stocks.filter import db as filter_db
 
+            source = "adata"
             frame, err = filter_db.fetch_quotes(code, start)
-            if err is not None:
-                errors.append(f"adata:{type(err).__name__}")
-            elif frame.empty:
-                errors.append("adata:empty")
-            else:
-                ordered.append(("adata", frame))
-        except Exception as exc:
-            errors.append(f"adata:{type(exc).__name__}")
+            if err is not None or len(frame) < _MIN_BARS:
+                detail = type(err).__name__ if err else f"short:{len(frame)}"
+                return None, f"kline:akshare:{issue},local:不足{_MIN_BARS}日,adata:{detail}"
 
-    # 先够长的，再按源优先级；同档比长度
-    pri = {"akshare": 0, "local_db": 1, "adata": 2}
-
-    def _rank(item: tuple[str, pd.DataFrame]) -> tuple:
-        src, frame = item
-        n = len(frame)
-        long_enough = 0 if n >= _MIN_BARS else 1
-        return (long_enough, pri.get(src, 9), -n)
-
-    ordered.sort(key=_rank)
-    last_tech_err: Optional[str] = None
-    for src, frame in ordered:
-        if frame is None or frame.empty:
-            continue
-        try:
-            snap = _tech_snapshot(frame)
-            snap["source"] = src
-            if src == "local_db":
-                snap["stale_warning"] = True
-            return snap, None
-        except Exception as exc:
-            last_tech_err = f"tech:{type(exc).__name__}: {exc}"
-            errors.append(f"{src}:{last_tech_err}")
-
-    detail = ",".join(errors) if errors else "unknown"
-    if last_tech_err:
-        return None, f"{last_tech_err}:{detail}"
-    return None, f"kline:empty:{detail}"
+    try:
+        snap = _tech_snapshot(frame)
+    except Exception as exc:
+        return None, f"tech:{source}:{type(exc).__name__}: {exc}"
+    snap["source"] = source
+    if source == "local_db":
+        snap["stale_warning"] = True
+    return snap, None
 
 
 def _build_hot_score_map(hot_data) -> dict[str, float]:
@@ -357,33 +316,39 @@ def _match_etf(
     concepts: list[str],
     etf_rows: Optional[list],
 ) -> Optional[dict[str, Any]]:
-    needles = [n for n in ([industry] if industry else []) + list(concepts) if n]
-    if not needles or not etf_rows:
-        return None
+    """精确主题/名称优先于子串匹配；同级候选按代码稳定取舍。"""
+    needles = [str(n).strip() for n in (industry, *concepts) if n and str(n).strip()]
     best = None
-    for row in etf_rows:
-        theme = str(row.get("theme") or "")
-        name = str(row.get("name") or "")
-        blob = theme + name
-        hit = next((n for n in needles if n and n in blob), None)
-        if not hit and theme:
-            hit = next((n for n in needles if theme and theme in n), None)
-        if not hit:
-            continue
-        cand = {
-            "theme": theme,
-            "code": row.get("code"),
-            "name": name,
-            "short_state": row.get("short_state"),
-            "mid_state": row.get("mid_state"),
-            "change_pct": finite_float(row.get("change_pct")),
-            "as_of": row.get("as_of"),
-            "target_as_of": row.get("target_as_of"),
-            "volume_status": row.get("volume_status"),
-            "matched_by": hit,
-        }
-        if best is None:
-            best = cand
+    best_key = None
+    for row in etf_rows or []:
+        theme = str(row.get("theme") or "").strip()
+        name = str(row.get("name") or "").strip()
+        for index, hit in enumerate(needles):
+            if hit == theme:
+                priority = 0
+            elif hit == name:
+                priority = 1
+            elif hit in theme or hit in name or (theme and theme in hit):
+                priority = 2
+            else:
+                continue
+            key = (priority, index, str(row.get("code") or ""), name, theme)
+            if best_key is not None and key >= best_key:
+                continue
+            best_key = key
+            best = {
+                "theme": theme,
+                "code": row.get("code"),
+                "name": name,
+                "short_state": row.get("short_state"),
+                "mid_state": row.get("mid_state"),
+                "change_pct": finite_float(row.get("change_pct")),
+                "as_of": row.get("as_of"),
+                "target_as_of": row.get("target_as_of"),
+                "volume_status": row.get("volume_status"),
+                "matched_by": hit,
+                "match_type": ("exact_theme", "exact_name", "substring")[priority],
+            }
     return best
 
 
@@ -651,6 +616,7 @@ def analyze(
             price = finite_float(getattr(row, "price", None))
             change_pct = finite_float(getattr(row, "change_percent", None))
             quote_as_of = getattr(row, "as_of", None)
+            exchange = getattr(row, "market", None)
         else:
             code = str(row.get("code") or "").strip()
             name = str(row.get("name") or "")
@@ -659,12 +625,18 @@ def analyze(
                 row.get("change_percent", row.get("change_pct"))
             )
             quote_as_of = row.get("as_of", row.get("trade_date"))
+            exchange = row.get("market")
         item_errors: list[str] = []
+        quote_day = _as_of_date(quote_as_of)
+        if price is None:
+            item_errors.append("quote:行情缺失")
         if code in tech_errors:
             item_errors.append(tech_errors[code])
         industry = (industry_by_code or {}).get(code)
         concepts = list((concepts_by_code or {}).get(code) or [])
         tech = tech_map.get(code)
+        if tech and quote_day and tech.get("as_of") and quote_day != tech["as_of"]:
+            item_errors.append(f"tech:日线 {tech['as_of']} 与行情日 {quote_day} 不一致")
         if tech is None and code not in tech_errors:
             item_errors.append("tech:missing")
         board = None
@@ -681,9 +653,10 @@ def analyze(
             {
                 "code": code,
                 "name": name,
+                "market": exchange,
                 "price": price,
                 "change_pct": change_pct,
-                "quote_as_of": _as_of_date(quote_as_of),
+                "quote_as_of": quote_day,
                 "industry": industry,
                 "concepts": concepts,
                 "tech": tech,

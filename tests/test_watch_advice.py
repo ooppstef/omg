@@ -177,6 +177,68 @@ class TestWatchAdviceHelpers(unittest.TestCase):
         self.assertEqual(watch_advice._sina_market_prefix("688347"), "sh")
         self.assertEqual(watch_advice._sina_market_prefix("300308"), "sz")
         self.assertEqual(watch_advice._sina_market_prefix("000892"), "sz")
+        self.assertEqual(watch_advice._sina_market_prefix("900901"), "sh")
+        self.assertEqual(watch_advice._sina_market_prefix("920978"), "bj")
+        self.assertEqual(watch_advice._sina_market_prefix("430047"), "bj")
+        self.assertEqual(watch_advice._sina_market_prefix("830472"), "bj")
+        with self.assertRaisesRegex(ValueError, "不支持"):
+            watch_advice._sina_market_prefix("123456")
+
+    @mock.patch("akshare.stock_zh_a_daily", return_value=pd.DataFrame())
+    def test_beijing_kline_never_uses_shanghai_prefix(self, daily):
+        watch_advice._fetch_kline_akshare("920978", start="2026-01-01")
+
+        self.assertEqual(daily.call_args.kwargs["symbol"], "bj920978")
+
+    def test_beijing_kline_does_not_retry_through_mainland_only_filter(self):
+        with (
+            mock.patch.object(watch_advice, "_fetch_kline_akshare", return_value=pd.DataFrame()),
+            mock.patch.object(watch_advice, "_fetch_kline_local") as local,
+            mock.patch("stocks.filter.db.fetch_quotes") as adata,
+        ):
+            snap, err = watch_advice._fetch_tech_for_code("920978", start="2026-01-01")
+        self.assertIsNone(snap)
+        self.assertIn("bj", err)
+        self.assertIn("不支持", err)
+        local.assert_not_called()
+        adata.assert_not_called()
+
+    def test_unsupported_code_returns_explicit_error_before_fetch(self):
+        with mock.patch("stocks.watch_advice._fetch_kline_akshare") as fetch:
+            snap, err = watch_advice._fetch_tech_for_code(
+                "123456", start="2026-01-01"
+            )
+
+        self.assertIsNone(snap)
+        self.assertIn("kline:unsupported", err)
+        self.assertIn("不支持的股票代码", err)
+        fetch.assert_not_called()
+
+    def test_etf_exact_theme_beats_substring_in_any_row_order(self):
+        rows = [
+            {"theme": "新能源", "code": "516160", "name": "新能源ETF"},
+            {"theme": "新能源车", "code": "515030", "name": "新能源车ETF华夏"},
+        ]
+
+        for ordered in (rows, list(reversed(rows))):
+            match = watch_advice._match_etf("新能源车", [], ordered)
+            self.assertEqual(match["code"], "515030")
+            self.assertEqual(match["matched_by"], "新能源车")
+            self.assertEqual(match["match_type"], "exact_theme")
+
+    def test_etf_exact_name_beats_substring(self):
+        match = watch_advice._match_etf(
+            "新能源车",
+            [],
+            [
+                {"theme": "新能源车ETF", "code": "516160", "name": "新能源车ETF"},
+                {"theme": "汽车", "code": "515030", "name": "新能源车"},
+            ],
+        )
+
+        self.assertEqual(match["code"], "515030")
+        self.assertEqual(match["matched_by"], "新能源车")
+        self.assertEqual(match["match_type"], "exact_name")
 
     def test_board_match_rot_hot_crowd_etf(self):
         board = watch_advice._board_for_item(
@@ -202,6 +264,8 @@ class TestWatchAdviceHelpers(unittest.TestCase):
         self.assertEqual(board["hot"][0]["name"], "存储芯片")
         self.assertEqual(board["crowd"]["crowd_pct"], 88.0)
         self.assertEqual(board["etf"]["code"], "512480")
+        self.assertEqual(board["etf"]["matched_by"], "半导体")
+        self.assertEqual(board["etf"]["match_type"], "exact_theme")
 
     def test_board_matches_industry_on_rot(self):
         board = watch_advice._board_for_item(
@@ -278,6 +342,7 @@ class TestWatchAdviceAnalyze(unittest.TestCase):
 
         self.assertIsNone(out["as_of"])
         self.assertEqual(out["as_of_dates"], ["2026-07-21", "2026-07-22"])
+        self.assertIn("日线 2026-07-21 与行情日 2026-07-22 不一致", out["items"][0]["errors"][0])
 
     def test_analyze_with_board_alignment(self):
         watch = [

@@ -20,13 +20,14 @@ class StockBase:
 
 
 class StockCurrentPrice:
-    def __init__(self, code, name, price, change_percent, amount, as_of=None):
+    def __init__(self, code, name, price, change_percent, amount, as_of=None, *, market=None):
         self.code = code
         self.name = name
         self.price = price
         self.change_percent = change_percent
         self.amount = amount
         self.as_of = as_of
+        self.market = market
 
     def amount_in_billion(self):
         try:

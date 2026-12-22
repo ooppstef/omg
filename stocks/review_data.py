@@ -32,11 +32,24 @@ def count(event):
         _counts[event] += 1
 
 
+def has_errors(data):
+    """工具可能按整份结果、逐只自选或逐日情绪返回错误。"""
+    if isinstance(data, dict):
+        if data.get("errors"):
+            return True
+        data = data.get("items")
+    return isinstance(data, list) and any(
+        isinstance(row, dict) and row.get("errors") for row in data
+    )
+
+
 def discard_failures():
-    """首批取数结束后再清理失败项，供模型按需补查。"""
+    """首批取数结束后清理失败或降级项，供模型按需补查。"""
     for key, task in list(_batch.items()):
         value = None if task.exception() else task.result()
-        if value is None or getattr(value, "empty", False):
+        # 自选和强势榜共享的技术快照以 (None, 错误) 表示拉取失败。
+        failed_tech = isinstance(value, tuple) and len(value) == 2 and value[0] is None
+        if value is None or getattr(value, "empty", False) or failed_tech or has_errors(value):
             del _batch[key]
 
 

@@ -56,9 +56,9 @@ TREND_PULLBACK_RULES = {
 
 
 def _detect_pattern(df):
-    """检测最新K线止跌形态。优先级：锤子线 > 双针 > 小阳企稳 > 十字星 > 缩量横住。
+    """检测最新K线止跌形态。优先级：锤子线 > 双针 > 窄幅企稳 > 十字星 > 小实体横住。
 
-    锤子线、十字星使用 TA-Lib 识别；双针探底、小阳企稳、缩量横住为自定义组合形态。
+    锤子线、十字星使用 TA-Lib 识别；双针探底、窄幅企稳、小实体横住为自定义组合形态。
     """
     if len(df) < 3:
         return None
@@ -83,7 +83,7 @@ def _detect_pattern(df):
     if pb > 0 and body > 0 and lower >= body * 1.5 and pl_shadow >= pb * 1.5:
         return "双针探底"
 
-    # 小阳企稳（自定义：涨跌幅 -0.5%~+1.5%，振幅收窄）
+    # 窄幅企稳（自定义：涨跌幅 -0.5%~+1.5%，振幅收窄；允许收阴）
     chg = None if _nan(last.get("change_pct")) else float(last["change_pct"])
     amp = None if _nan(last.get("amplitude")) else float(last["amplitude"])
     if len(df) >= 4 and "amplitude" in df.columns:
@@ -96,7 +96,7 @@ def _detect_pattern(df):
             and avg_amp > 0
             and amp <= avg_amp * 0.8
         ):
-            return "小阳企稳"
+            return "窄幅企稳"
 
     # TA-Lib: 十字星 (Doji)
     # 特征：开盘价≈收盘价，实体极小，上下影线可长可短
@@ -104,7 +104,7 @@ def _detect_pattern(df):
     if talib.CDLDOJI(op, hi, lo, cl)[-1] != 0:
         return "十字星"
 
-    # 缩量横住（自定义：连续3日小实体，未创新低）
+    # 小实体横住（自定义：连续3日小实体，未创新低；不判断成交量）
     prev2 = df.iloc[-3]
     p2b = abs(float(prev2["close"]) - float(prev2["open"]))
     thresh = 0.015
@@ -113,7 +113,7 @@ def _detect_pattern(df):
         for b, ref in [(body, cl[-1]), (pb, float(prev["close"])), (p2b, float(prev2["close"]))]
     )
     if all_small and lo[-1] >= min(float(prev["low"]), float(prev2["low"])) * 0.995:
-        return "缩量横住"
+        return "小实体横住"
 
     return None
 
@@ -152,9 +152,9 @@ def _pick_signal(df):
     if rng > 0 and body > 0 and lower >= max(body * 1.8, rng * 0.35) and chg >= -1.5:
         return "长下影修复"
 
-    # 跌速收敛：前一日杀跌更重，当日跌幅明显收窄。
+    # 跌势放缓：前一日下跌更重，当日跌幅明显收窄或转涨（包含转涨情形）。
     if prev_chg < 0 and chg >= prev_chg * 0.7 and chg > prev_chg and prev_chg <= prev2_chg:
-        return "跌速收敛"
+        return "跌势放缓"
 
     # 低点企稳：最近不再创新低，且实体收窄。
     if low >= min(prev_low, prev2_low) * 0.995 and body / max(c, 1.0) <= 0.015:
@@ -423,8 +423,15 @@ def _pullback_state(df):
 
 
 def _trigger_state(df, signal):
-    """评估触发质量。"""
-    state = {"ok": False, "score": 0.0, "notes": [], "risks": []}
+    """评估触发质量，并区分完整触发与修复入选。"""
+    state = {
+        "ok": False,
+        "score": 0.0,
+        "notes": [],
+        "risks": [],
+        "trigger_type": "",
+        "unmet": [],
+    }
     if signal is None:
         state["notes"].append("缺少企稳信号")
         return state
@@ -466,11 +473,11 @@ def _trigger_state(df, signal):
     state["score"] += {
         "锤子线": 12,
         "双针探底": 11,
-        "小阳企稳": 10,
+        "窄幅企稳": 10,
         "十字星": 9,
-        "缩量横住": 8,
+        "小实体横住": 8,
         "长下影修复": 9,
-        "跌速收敛": 8,
+        "跌势放缓": 8,
         "低点企稳": 8,
         "小实体止跌": 7,
     }.get(signal, 7)
@@ -522,7 +529,13 @@ def _trigger_state(df, signal):
         and close_loc_repair_ok
         and (ppo_repair_soft or adosc_ok or obv_rising)
     )
-    state["ok"] = signal is not None and (full_trigger_ok or repair_ok)
+    # 弱项全部展示，只有原规则中的风险项参与候选分级。
+    state["unmet"] = state["risks"] + state["notes"]
+    if full_trigger_ok:
+        state["trigger_type"] = "完整触发"
+    elif repair_ok:
+        state["trigger_type"] = "修复入选"
+    state["ok"] = full_trigger_ok or repair_ok
     return state
 
 
@@ -597,15 +610,18 @@ def trend_pullback(code, df):
     trigger_score = trigger["score"]
     score = trend_score + pullback_score + trigger_score
 
-    risks = list(dict.fromkeys(trend["risks"] + pullback["risks"] + trigger["risks"]))
-    cand_type = "标准企稳" if not risks else "高风险修复"
-    risk_text = "无明显风险" if not risks else "，".join(risks)
+    unmet = trigger["unmet"]
+    risks = trend["risks"] + pullback["risks"]
+    cand_type = "高风险修复" if risks or trigger["risks"] else "标准企稳"
+    risk_text = "，".join(risks + unmet) or "无明显风险"
 
     return {
         "code": code,
         "name": "",
         "形态": signal,
         "候选类型": cand_type,
+        "触发类型": trigger["trigger_type"],
+        "未满足关键条件": "；".join(unmet) if unmet else "无",
         "风险说明": risk_text,
         "触发说明": f"{signal} / Trend:{int(trend_score)} Pullback:{int(pullback_score)} Trigger:{int(trigger_score)}",
         "总分": round(score, 1),

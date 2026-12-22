@@ -919,6 +919,7 @@ def ensure_etf_as_of(
                     filled = True
         if filled:
             meta["ohl_patched"] = True
+            meta["prev_close"] = finite_float(spot.get("prev_close"))
         return frame, meta
 
     prev_close = finite_float(frame.iloc[-1].get("close"))
@@ -936,8 +937,9 @@ def ensure_etf_as_of(
         return frame, meta
 
     change_pct = finite_float(spot.get("change_pct"))
-    if change_pct is None:
-        change_pct = (close / prev_close - 1.0) * 100.0
+    spot_prev = finite_float(spot.get("prev_close"))
+    if change_pct is None and spot_prev and spot_prev > 0:
+        change_pct = (close / spot_prev - 1.0) * 100.0
 
     amount = finite_float(spot.get("amount"))
     if _is_partial_spot_day(target_as_of):
@@ -971,6 +973,7 @@ def ensure_etf_as_of(
             "as_of": target_as_of,
             "change_source": CHANGE_SOURCE_EM_SPOT,
             "patched": True,
+            "prev_close": spot_prev,
             "volume_status": volume_status,
         }
     )
@@ -1005,8 +1008,14 @@ def _frame_ohlc_series(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
     return close, amount
 
 
-def _parse_change_pct(value) -> Optional[float]:
-    return finite_float(value)
+def _verified_prev_close(close: pd.Series, bench_close: pd.Series) -> Optional[float]:
+    """两条已按日期排序的日线必须在同一交易日结束、前一日也相同。"""
+    if len(close) < 2 or bench_close.empty:
+        return None
+    trading_days = bench_close.loc[:close.index[-1]].index
+    if not close.index[-2:].equals(trading_days[-2:]):
+        return None
+    return finite_float(close.iloc[-2])
 
 
 def analyze_one(
@@ -1041,8 +1050,12 @@ def analyze_one(
     if frame.empty:
         return row
 
+    prev_close = None
     if target_as_of:
         frame, asof_meta = ensure_etf_as_of(frame, code, target_as_of)
+        if frame.empty:
+            return row
+        prev_close = asof_meta.get("prev_close")
         row["as_of"] = asof_meta.get("as_of")
         row["change_source"] = asof_meta.get("change_source") or CHANGE_SOURCE_ADATA
         row["patched"] = bool(asof_meta.get("patched"))
@@ -1060,9 +1073,11 @@ def analyze_one(
     close, amount = _frame_ohlc_series(frame)
     result = classify_etf(close, amount, bench_close)
     last = frame.iloc[-1]
-    prev_close = None
-    if len(frame) >= 2:
-        prev_close = finite_float(frame.iloc[-2].get("close"))
+    if prev_close is None:
+        prev_close = _verified_prev_close(close, bench_close)
+    change_pct = finite_float(last.get("change_pct"))
+    if row["patched"] and change_pct is None and prev_close:
+        change_pct = (float(last["close"]) / prev_close - 1.0) * 100.0
     session_path = session_path_from_bar(
         open_=finite_float(last.get("open")),
         high=finite_float(last.get("high")),
@@ -1077,7 +1092,7 @@ def analyze_one(
             "mid_state": result["mid_state"],
             "short_reasons": result.get("short_reasons") or [],
             "mid_reasons": result.get("mid_reasons") or [],
-            "change_pct": _parse_change_pct(last.get("change_pct")),
+            "change_pct": change_pct,
             "features": result["features"],
             "session_path": session_path,
         }

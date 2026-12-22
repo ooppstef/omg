@@ -56,7 +56,7 @@ def rot():
 
 
 def crowd():
-    """概念交易拥挤度（3年分位）"""
+    """行业交易拥挤度（实际历史区间分位）"""
     rows = crowd_ana.scan_concept_crowding(top=15)
     crowd_ana.print_crowding_table(rows)
     return bool(rows)

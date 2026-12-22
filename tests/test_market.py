@@ -7,6 +7,21 @@ from stocks import market
 
 
 class TestIndexCurrentPrice(unittest.TestCase):
+    def test_stock_list_routes_beijing_to_dated_quotes_and_preserves_order(self):
+        with (
+            patch("stocks.market.adata.stock.market.list_market_current", return_value=pd.DataFrame([
+                {"stock_code": "600000", "price": 10},
+            ])) as adata_quotes,
+            patch("stocks.ths_quotes.quotes", return_value={
+                "920978.BJ": {"price": 12, "as_of": "2026-12-21T15:00:00+08:00"}
+            }) as quotes,
+        ):
+            rows = market.get_market_current_price(["920978", "600000"])
+        adata_quotes.assert_called_once_with(["600000"])
+        quotes.assert_called_once_with(["920978.BJ"])
+        self.assertEqual([row.code for row in rows], ["920978", "600000"])
+        self.assertEqual(rows[0].market, "BJ")
+
     @patch("stocks.market.adata.stock.market.list_market_current")
     def test_stock_snapshot_excludes_invalid_prices(self, current):
         current.return_value = pd.DataFrame(

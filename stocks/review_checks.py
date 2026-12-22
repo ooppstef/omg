@@ -1,0 +1,212 @@
+"""在复盘交付前核对明确标注的股票身份、报价与规则结果。"""
+
+from __future__ import annotations
+
+import html
+import re
+from datetime import date
+
+from stocks import db
+
+_CODE = re.compile(r"(?<!\d)(\d{6})(?!\d)")
+_AFTER = re.compile(r"\s*[（(\-—:：]?\s*([\u4e00-\u9fffA-Za-zＡ-Ｚ*]{2,12})")
+_BEFORE = re.compile(r"([\u4e00-\u9fffA-Za-zＡ-Ｚ*]{2,12})\s*[（(]?\s*$")
+_DATA_DAY = re.compile(
+    r"(?<![\u4e00-\u9fff])(?:行情)?数据日(?:为)?[：:\s]*(\d{4})\s*[-._年]\s*(\d{1,2})"
+    r"\s*[-._月]\s*(\d{1,2})(?:\s*日)?(\s*星期[一二三四五六日])?"
+)
+_REPORT_PART = re.compile(r"<(title|header|h1|footer)\b[^>]*>.*?</\1>", re.I | re.S)
+_BLOCK = re.compile(
+    r"<(?P<tag>article(?=[^>]*\b(?:stock|watch|bottom|rec)-card\b)|div(?=[^>]*\brank-name\b)|p|li|tr|h3)\b[^>]*>"
+    r"(?P<body>.*?)</(?P=tag)>", re.S | re.I,
+)
+_PARAGRAPH = re.compile(r"<p\b[^>]*>(?P<body>.*?)</p>", re.S | re.I)
+_NUMBER = r"\s*[：:]?\s*([+−-]?\d+(?:\.\d+)?)\s*"
+_DEV3 = re.compile(r"(?:3|三)\s*日(?:偏离|超额)" + _NUMBER + r"pp", re.I)
+_FIELDS = (
+    ("excess3", "3日偏离", _DEV3),
+    ("max_gain", "最高涨幅", re.compile(r"最高(?:涨幅)?" + _NUMBER + "%")),
+    ("change_pct", "收盘涨幅", re.compile(r"(?:收盘涨幅|今日涨幅|今日)" + _NUMBER + "%")),
+    # 启动卡的「收盘 88%」表示日内位置，财报的「营收 +10%」也不是股价涨幅。
+    ("change_pct", "收盘涨幅", re.compile(r"(?<![\u4e00-\u9fff])收(?:盘)?\s*([+−-]\d+(?:\.\d+)?)\s*%")),
+    ("change_pct", "当日涨幅", re.compile(r"(?<!\d)\d{6}\s*([+−-]\d+(?:\.\d+)?)\s*%\s*\|")),
+    ("change_pct", "当日涨幅", re.compile(_NUMBER + r"%\s*今日\s*\|")),
+    ("price", "收盘价", re.compile(_NUMBER + r"元\s*[+−-]?\d+(?:\.\d+)?%")),
+    ("change_pct", "当日涨幅", re.compile(r"元" + _NUMBER + "%")),
+    ("fade_pp", "回落", re.compile(r"回落" + _NUMBER + "pp", re.I)),
+)
+_ACTION = re.compile(r"(?:action|规则动作|操作口径)\s*[为是:：]?\s*[「“]?(低吸|追高|不参与|待核实)", re.I)
+_SPACE = re.compile(r"空间(?:仍|为)?(充足|偏紧|受限)")
+
+
+def declared_day(text: str) -> str | None:
+    # 复盘页的正文可能还列出了单独的问财数据日，不能拿它作为归档日。
+    labels = " ".join(part[0] for part in _REPORT_PART.finditer(text))
+    match = _DATA_DAY.search(labels or text)
+    return date(*map(int, match.groups()[:3])).isoformat() if match else None
+
+
+def _data(evidence, name):
+    return (evidence.get(name) or {}).get("data") or {}
+
+
+def data_day(evidence: dict) -> str | None:
+    """只读各行情工具的主日期，忽略请求时点、日线历史和新闻日期。"""
+    mood = _data(evidence, "mood")
+    return (
+        _data(evidence, "strength").get("quote_trade_date")
+        or _data(evidence, "list").get("as_of")
+        or (mood[-1].get("trade_date") if mood else None)
+        or _data(evidence, "style").get("as_of")
+    )
+
+
+def _stock_facts(evidence, day):
+    strength = _data(evidence, "strength")
+    facts = {}
+    for row in (
+        *strength.get("stocks", []), *strength.get("bottom", []),
+        *(leader for theme in strength.get("themes", []) for leader in theme["leaders"]),
+        *_data(evidence, "leaders").get("leaders", []),
+        *_data(evidence, "watch_advice").get("items", []),
+        *_data(evidence, "list").get("watchlist", []),
+    ):
+        code = row["code"]
+        row_day = row.get("trade_date") or row.get("quote_as_of") or row.get("as_of")
+        if not row_day or row_day[:10] != day:
+            continue
+        fact = facts.setdefault(code, {})
+        for key in ("name", "market", "price", "excess3", "space", "action", "max_gain", "fade_pp"):
+            value = row.get(key)
+            if value is None or (key == "name" and value in ("", code)):
+                continue
+            if key in ("name", "market") and key in fact and fact[key] != value:
+                fact["conflict"] = True
+                break
+            fact[key] = value
+        change = row.get("close_gain", row.get("change_pct", row.get("change_percent")))
+        if change is not None:
+            fact.setdefault("change_pct", change)
+    return facts
+
+
+def _load_catalog(facts=None):
+    names = db.base_names()
+    names.update({code: row["name"] for code, row in (facts or {}).items() if row.get("name")})
+    codes = {}
+    for code, name in names.items():
+        codes.setdefault(name, set()).add(code)
+    return names, codes
+
+
+def _visible(fragment):
+    # 固定卡片里百分比在标签前面，隔开相邻的「今日」「5 日」等指标。
+    return html.unescape(re.sub(r"<[^>]*>", " ", fragment.replace("</div>", " | ")))
+
+
+def find_identity_conflicts(text: str, catalog=None) -> list[dict]:
+    """只认代码紧邻的已知简称，不把比较句中的其他股票当成该代码的简称。"""
+    names, codes = catalog if catalog is not None else _load_catalog()
+    text = _visible(text)
+    conflicts = []
+    for match in _CODE.finditer(text):
+        code = match[1]
+        if code not in names:
+            continue
+        after = _AFTER.match(text, match.end())
+        before = _BEFORE.search(text, max(0, match.start() - 20), match.start())
+        for token, direction in ((after, 1), (before, -1)):
+            if not token:
+                continue
+            word = token[1]
+            for size in range(len(word), 1, -1):
+                name = word[:size] if direction == 1 else word[-size:]
+                if name in codes:
+                    if code not in codes[name]:
+                        conflicts.append({"code": code, "expected": names[code], "mentioned": name})
+                    break
+    return conflicts
+
+
+def _fact_gap(code, text, fact):
+    if fact.get("conflict"):
+        return "同日工具的证券身份不一致"
+    market = re.search(rf"{code}\.(SH|SZ|BJ)\b", text, re.I)
+    if market and fact.get("market") and market[1].upper() != fact["market"]:
+        return "证券市场与代码不符"
+    for key, label, pattern in _FIELDS:
+        value = fact.get(key)
+        if value is None:
+            continue
+        for match in pattern.finditer(text):
+            raw = match[1].replace("−", "-")
+            digits = len(raw.partition(".")[2])
+            if abs(float(raw) - value) > 0.5 * 10 ** -digits + 1e-9:
+                return f"{label}与同日行情不符"
+    action = _ACTION.search(text)
+    if action and fact.get("action") and action[1] != fact["action"]:
+        return "动作与规则结果不符"
+    space = _SPACE.search(text)
+    if space and fact.get("space") and "空间" + space[1] != fact["space"]["label"]:
+        return "空间与规则结果不符"
+    if space and space[1] == "充足" and not fact.get("space"):
+        dev = _DEV3.search(text)
+        if dev:
+            from stocks.strength import SPACE_ROOMY, _space_of
+
+            value = float(dev[1].replace("−", "-"))
+            if _space_of(code, excess3=value)["label"] != SPACE_ROOMY:
+                return "空间与3日偏离不符"
+    return None
+
+
+def checked_html(rendered: str, target: date, evidence: dict) -> str:
+    """按固定模板的个股卡片、表格行和段落处理，仅将冲突条目标为缺口。"""
+    day = target.isoformat()
+    facts = _stock_facts(evidence, day)
+    names, codes = _load_catalog(facts)
+
+    def check(fragment, card_code=None):
+        text = _visible(fragment)
+        conflicts = find_identity_conflicts(fragment, (names, codes))
+        if conflicts:
+            return f"数据缺口（{conflicts[0]['code']} 简称与代码不符）"
+        symbols = set(_CODE.findall(text))
+        if not symbols and card_code:
+            symbols.add(card_code)
+        if len(symbols) == 1 and declared_day(text) in (None, day):
+            code = symbols.pop()
+            reason = _fact_gap(code, text, facts.get(code, {}))
+            if reason:
+                return f"数据缺口（{code} {reason}）"
+        return fragment
+
+    def check_block(match):
+        body = match["body"]
+        symbols = set(_CODE.findall(_visible(body)))
+        if not symbols:
+            return match[0]
+        if match["tag"] == "article" and len(symbols) == 1:
+            # 数值冲突只遮掉对应说明，保留同一张卡片内仍可信的报价和其他段落。
+            code = symbols.pop()
+
+            def note(m):
+                return m[0].replace(m["body"], check(m["body"], code), 1)
+
+            checked = check(_PARAGRAPH.sub(note, body))
+        elif match["tag"] in ("p", "li") and len(symbols) > 1:
+            checked = "".join(check(part) for part in re.split(r"([；。])", body))
+        else:
+            checked = check(body)
+        if body == checked:
+            return match[0]
+        if match["tag"] == "tr":
+            checked = f"<td>{checked}</td>"
+        return match[0].replace(body, checked, 1)
+
+    def day_label(match):
+        weekday = " 星期" + "一二三四五六日"[target.weekday()] if match[4] else ""
+        return f"数据日 {target}{weekday}"
+
+    rendered = _REPORT_PART.sub(lambda m: _DATA_DAY.sub(day_label, m[0]), rendered)
+    return _BLOCK.sub(check_block, rendered)

@@ -13,11 +13,11 @@ Markdown 也可作为兜底输入，渲染成同一套外壳。
 from __future__ import annotations
 
 import argparse
+import json
 import sys
-from datetime import date
 from pathlib import Path
 
-from stocks import review_html
+from stocks import review_checks, review_html
 
 
 def _read_body(path: str) -> str:
@@ -33,11 +33,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="渲染固定版式日复盘 HTML")
     parser.add_argument("body", help="HTML body 文件，或 - 从 stdin 读取")
     parser.add_argument("--title", default=None, help="页面标题")
+    parser.add_argument("--evidence", type=Path, help="本轮 stocks.ai.daily_review 输出的行情 JSON")
     parser.add_argument(
         "--date",
         dest="data_date",
-        default=date.today().isoformat(),
-        help="数据日，支持 2026-10-27 / 2026_10_27 / 20261027",
+        help="数据日，默认按行情证据或正文中标注的数据日归档",
     )
     parser.add_argument(
         "--mode",
@@ -73,13 +73,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        data_date = review_html.parse_date(args.data_date)
-    except review_html.ReviewHTMLError as exc:
+        content = _read_body(args.body)
+        evidence = json.loads(args.evidence.read_text(encoding="utf-8")) if args.evidence else {}
+        day = args.data_date or review_checks.data_day(evidence) or review_checks.declared_day(content)
+        if not day:
+            parser.error("无法确认复盘数据日，请提供 --date 或 --evidence")
+        data_date = review_html.parse_date(day)
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
     title = args.title or f"A 股日复盘 · 数据日 {data_date:%Y-%m-%d}"
     try:
-        content = _read_body(args.body)
         dest = review_html.deliver(
             content,
             title=title,
@@ -88,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
             archive_file=args.archive,
             desktop=args.desktop,
             mode=args.mode,
+            evidence=evidence,
         )
     except review_html.ReviewHTMLError as exc:
         print(f"HTML 复盘渲染失败: {exc}", file=sys.stderr)

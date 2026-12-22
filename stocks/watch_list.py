@@ -18,17 +18,18 @@ def get_stock_list(list_type: ListType):
 def _process_notice_list(list_data):
     stocks = []
     pattern_alpha = re.compile(r"^[A-Za-z]+$")
-    pattern_numeric = re.compile(r"^\d+$")
+    pattern_numeric = re.compile(r"^(\d+)(?:\.(?:SH|SZ|BJ))?$", re.I)
 
     for item in list_data:
         if pattern_alpha.match(item):
             stock = db.search_base_by_short_prefix(item)
-        elif pattern_numeric.match(item):
-            result = db.search_base_by_code(item)
+        elif match := pattern_numeric.match(item):
+            code = match[1]
+            result = db.search_base_by_code(code)
             if result is not None:
                 stock = [result]
             else:
-                stock = [db.StockBase.init_with_code(item)]
+                stock = [db.StockBase.init_with_code(code)]
         else:
             stock = db.search_base_by_names_like(item)
         stocks.extend(stock if isinstance(stock, list) else [stock])

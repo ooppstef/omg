@@ -5,7 +5,7 @@ import unittest
 
 import pandas as pd
 
-from stocks.quote import clean_numeric, parse_date_series
+from stocks.quote import clean_numeric, close_location, is_valid_trade_row, parse_date_series
 
 
 class TestParseDateSeries(unittest.TestCase):
@@ -48,6 +48,31 @@ class TestCleanNumeric(unittest.TestCase):
 
     def test_empty_series(self):
         self.assertTrue(clean_numeric(pd.Series(dtype=float)).empty)
+
+
+class TestCloseLocation(unittest.TestCase):
+    def test_decimal_prices_keep_the_seventy_percent_boundary(self):
+        self.assertEqual(close_location(5.20, 5.10, 5.17), 0.70)
+        self.assertLess(close_location(5.20, 5.10, 5.1699), 0.70)
+
+    def test_invalid_or_missing_prices_return_none(self):
+        for values in ((5.1, 5.1, 5.1), (5.2, 5.1, float("nan")), (5.2, 5.1, None)):
+            with self.subTest(values=values):
+                self.assertIsNone(close_location(*values))
+
+
+class TestIsValidTradeRow(unittest.TestCase):
+    def test_normal_flat_trade_row_is_valid(self):
+        self.assertTrue(is_valid_trade_row({"close": 10.0, "amount": 1000.0, "change_pct": 0.0}))
+
+    def test_suspension_placeholders_are_invalid(self):
+        for row in (
+            {"close": 10.0, "amount": 0.0, "change_pct": 0.0},
+            {"close": 0.0, "amount": 1000.0, "change_pct": -100.0},
+            {"close": 10.0, "amount": 1000.0, "change_pct": -100.0},
+        ):
+            with self.subTest(row=row):
+                self.assertFalse(is_valid_trade_row(row))
 
 
 if __name__ == "__main__":

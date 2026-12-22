@@ -158,6 +158,17 @@ class TestTHSSync(unittest.TestCase):
         self.assertEqual(data["groups"][0]["name"], "观察")
         self.assertTrue(data["cache_stale"])
 
+    def test_display_groups_hide_stale_cache_but_internal_list_keeps_it(self):
+        group = _local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")
+        ths_sync._save_watchlist(
+            [group],
+            cache_stale=True,
+            account_key=ths_sync._settings()["account_key"],
+        )
+
+        self.assertEqual(ths_sync.list_groups()[0]["symbols"], ["600519.SH"])
+        self.assertEqual(ths_sync.list_display_groups(), [])
+
     def test_v3_cache_requires_refresh_before_editing_market_codes(self):
         path = ths_sync._watchlist_path()
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -280,6 +291,8 @@ class TestTHSSync(unittest.TestCase):
             self.assertFalse(ths_sync.get_status()["cache_stale"])
             os.environ["OMG_THS_COOKIES"] = "userid=second-account; sessionid=another"
             self.assertTrue(ths_sync.get_status()["cache_stale"])
+            self.assertEqual(ths_sync.list_groups()[0]["name"], "观察")
+            self.assertEqual(ths_sync.list_display_groups(), [])
             for fn, args in (
                 (ths_sync.add_group, ("新组",)),
                 (ths_sync.update_symbol_groups, ("600519.SH", {original["id"]: False})),
@@ -380,6 +393,24 @@ class TestTHSSync(unittest.TestCase):
                 {"type": "add_items", "group": "__selfstock__", "symbols": [symbol]},
             ])
         self.assertEqual(ths_sync.list_groups()[0]["symbols"], [symbol])
+        self.assertTrue(ths_sync.get_status()["cache_stale"])
+
+    def test_membership_rejects_unconfirmed_removal_after_addition(self):
+        symbol = "600519.SH"
+        _seed_watchlist([
+            _local_group("a", "原组", [symbol], "0_1"),
+            _local_group("b", "观察", [], "0_2"),
+        ])
+        readback = [
+            _remote_group("0_1", "原组", [symbol]),
+            _remote_group("0_2", "观察", [symbol]),
+        ]
+        with patch.object(ths_sync, "_remote_call", return_value={"groups": readback}) as remote:
+            with self.assertRaisesRegex(ths_sync.THSSyncError, "未确认全部分组变更"):
+                ths_sync.update_symbol_groups(symbol, {"a": False, "b": True})
+        self.assertEqual(remote.call_count, 2)
+        self.assertTrue(ths_sync.get_status()["cache_stale"])
+        self.assertEqual(ths_sync.list_display_groups(), [])
 
     def test_membership_rejects_readonly_before_submitting_anything(self):
         _seed_watchlist([
@@ -453,6 +484,34 @@ class TestTHSSync(unittest.TestCase):
             [{"type": "remove_items", "group": "0_1", "symbols": ["000001.SZ"]}],
         )
         self.assertEqual(ths_sync._find_group(groups, "观察")["symbols"], ["600519.SH"])
+
+    def test_remove_symbols_rejects_partial_cloud_readback(self):
+        _seed_watchlist(
+            [
+                _local_group(
+                    "local:a", "观察", ["600519.SH", "000001.SZ"], ths_id="0_1"
+                )
+            ]
+        )
+        partial = [_remote_group("0_1", "观察", ["600519.SH"])]
+        with patch.object(
+            ths_sync, "_remote_call", return_value={"groups": partial}
+        ) as remote_call:
+            with self.assertRaisesRegex(ths_sync.THSSyncError, "未确认全部移除"):
+                ths_sync.remove_symbols("local:a", ["600519.SH", "000001.SZ"])
+
+        self.assertEqual(
+            remote_call.call_args.kwargs["operations"],
+            [{
+                "type": "remove_items", "group": "0_1",
+                "symbols": ["600519.SH", "000001.SZ"],
+            }],
+        )
+        self.assertEqual(
+            ths_sync._find_group(ths_sync.list_groups(), "观察")["symbols"],
+            ["600519.SH"],
+        )
+        self.assertTrue(ths_sync.get_status()["cache_stale"])
 
     def test_failed_remote_write_does_not_change_cache(self):
         _seed_watchlist(
@@ -934,6 +993,36 @@ class TestTHSWeb(unittest.TestCase):
         self.assertEqual(self.client.get("/api/groups").status_code, 403)
         response = self.client.get("/api/groups", headers=self.headers)
         self.assertEqual(response.status_code, 200)
+
+    def test_groups_and_quotes_hide_stale_or_other_account_cache(self):
+        group = _local_group("local:a", "观察", ["600519.SH"], ths_id="0_1")
+        current_account = ths_sync._settings()["account_key"]
+        for cache_stale, account_key in (
+            (True, current_account),
+            (False, "another-account"),
+        ):
+            with self.subTest(cache_stale=cache_stale, account_key=account_key):
+                ths_sync._save_watchlist(
+                    [group], cache_stale=cache_stale, account_key=account_key
+                )
+                with patch.object(ths_quotes, "quotes") as quotes:
+                    groups_response = self.client.get("/api/groups", headers=self.headers)
+                    quotes_response = self.client.get(
+                        "/api/quotes?group=local:a", headers=self.headers
+                    )
+                self.assertEqual(groups_response.get_json()["data"]["groups"], [])
+                self.assertEqual(quotes_response.get_json()["data"], {})
+                quotes.assert_not_called()
+
+        ths_sync._save_watchlist([group], account_key=current_account)
+        with patch.object(ths_quotes, "quotes", return_value={"600519.SH": {"price": 1}}) as quotes:
+            groups_response = self.client.get("/api/groups", headers=self.headers)
+            quotes_response = self.client.get(
+                "/api/quotes?group=local:a", headers=self.headers
+            )
+        self.assertEqual(groups_response.get_json()["data"]["groups"][0]["name"], "观察")
+        quotes.assert_called_once_with([*ths_quotes.INDEXES, "600519.SH"])
+        self.assertEqual(quotes_response.get_json()["data"], {"600519.SH": {"price": 1}})
 
     def test_market_aggregates_three_exchanges_only_on_the_same_date(self):
         rows = [

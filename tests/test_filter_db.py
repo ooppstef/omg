@@ -116,6 +116,34 @@ class TestCoverage(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(ratio, 0.5)
 
+    def test_history_coverage_respects_target_date_limit(self):
+        rows = [
+            (
+                "000001",
+                f"2026-{month:02d}-{day:02d}",
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+            )
+            for month, day in ((5, 1), (5, 2), (8, 1), (8, 2))
+        ]
+        self.conn.executemany("INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+        self.conn.commit()
+
+        count, ratio = db._check_history_coverage(
+            self.conn,
+            expected=["000001"],
+            min_rows=4,
+            target_date="2026-07-17",
+        )
+
+        self.assertEqual((count, ratio), (0, 0.0))
+
     def test_stamp_matches_verified_target_not_wall_clock_date(self):
         self.assertTrue(
             db._stamp_matches_target(
@@ -182,6 +210,20 @@ class TestBatchFetch(unittest.TestCase):
                     ])
                 finally:
                     conn.close()
+
+    def test_adjusted_backfill_keeps_rows_earlier_than_local_start(self):
+        with _open(":memory:") as conn:
+            conn.execute(db.DDL)
+            sql = "INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)"
+            conn.execute(sql, ("600001", "2026-07-16", 10, 10, 10, 10, 100, 1000, 0, 1))
+            rows = [
+                ("600001", f"2026-07-{day}", 5, 5, 5, 5, 100, 1000, 0, 1)
+                for day in (14, 15, 16, 17)
+            ]
+            with patch.object(db, "_fetch_one", return_value=("600001", rows, None)) as fetch:
+                db._batch_fetch(["600001"], "2026-07-01", conn, "DailyQuote", "补历史", False)
+            fetch.assert_called_once_with("600001", "2026-07-01")
+            self.assertEqual(conn.execute("SELECT * FROM DailyQuote ORDER BY trade_date").fetchall(), rows)
 
     def test_incremental_fetch_overlaps_each_stocks_own_latest_date(self):
         conn = sqlite3.connect(":memory:")
@@ -425,13 +467,16 @@ class TestBatchFetch(unittest.TestCase):
                     ("000001", "2026-07-17", 1, 1, 1, 1, 1, 1, 0, 0),
                 )
 
-            def fill_tmp(_codes, _start, conn, table, _label, _progress):
+            def fill_tmp(_codes, _start, conn, table, _label, _progress, target_date=None):
+                end = datetime.date(2026, 7, 17)
+                rows = [
+                    (code, (end - datetime.timedelta(days=offset)).isoformat(), 1, 1, 1, 1, 1, 1, 0, 0)
+                    for code in ("000001", "000002")
+                    for offset in range(60)
+                ]
                 conn.executemany(
                     f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    [
-                        ("000001", "2026-07-17", 1, 1, 1, 1, 1, 1, 0, 0),
-                        ("000002", "2026-07-17", 1, 1, 1, 1, 1, 1, 0, 0),
-                    ],
+                    rows,
                 )
                 conn.commit()
                 return 2, 0, []
@@ -528,7 +573,7 @@ class TestBatchFetch(unittest.TestCase):
                     ],
                 )
 
-            def fill_history(_progress=True, codes=None):
+            def fill_history(_progress=True, codes=None, target_date=None):
                 start = datetime.date(2026, 5, 19)
                 rows = []
                 for code in codes:
@@ -555,6 +600,379 @@ class TestBatchFetch(unittest.TestCase):
                 db.ensure_data(progress=False)
 
             full.assert_called_once()
+
+
+class TestTargetDateLimits(unittest.TestCase):
+    @staticmethod
+    def _quote_row(code, day, close=10.0):
+        return (code, day, close, close, close, close, 100.0, 1000.0, 0.0, 1.0)
+
+    @patch("stocks.filter.db.adata.stock.market.get_market")
+    def test_fetch_one_filters_rows_after_target_date(self, get_market):
+        get_market.return_value = pd.DataFrame(
+            [
+                {
+                    "trade_date": "2026-07-17",
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.8,
+                    "close": 10.2,
+                    "volume": 100.0,
+                    "amount": 1000.0,
+                    "change_pct": 2.0,
+                    "turnover": 1.0,
+                },
+                {
+                    "trade_date": "2026-07-18",
+                    "open": 10.2,
+                    "high": 10.6,
+                    "low": 10.0,
+                    "close": 10.4,
+                    "volume": 100.0,
+                    "amount": 1000.0,
+                    "change_pct": 2.0,
+                    "turnover": 1.0,
+                },
+            ]
+        )
+
+        code, rows, error = db._fetch_one(
+            "600000", "2026-07-01", target_date="2026-07-17"
+        )
+
+        self.assertEqual(code, "600000")
+        self.assertIsNone(error)
+        self.assertEqual([row[1] for row in rows], ["2026-07-17"])
+        get_market.assert_called_once_with(
+            stock_code="600000",
+            start_date="2026-07-01",
+            end_date="2026-07-17",
+        )
+
+    def test_batch_fetch_enforces_target_even_if_fetch_ignores_it(self):
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute(db.DDL)
+            conn.execute(
+                "INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)",
+                self._quote_row("600000", "2026-07-18"),
+            )
+            fetched = [
+                self._quote_row("600000", "2026-07-17"),
+                self._quote_row("600000", "2026-07-18"),
+            ]
+            with patch.object(db, "_fetch_one", return_value=("600000", fetched, None)) as fetch:
+                ok, fail, _ = db._batch_fetch(
+                    ["600000"],
+                    "2026-07-01",
+                    conn,
+                    "DailyQuote",
+                    "test",
+                    False,
+                    target_date="2026-07-17",
+                )
+
+            actual = conn.execute("SELECT trade_date FROM DailyQuote").fetchall()
+            self.assertEqual(actual, [("2026-07-17",)])
+            self.assertEqual((ok, fail), (1, 0))
+            fetch.assert_called_once_with(
+                "600000", "2026-07-01", target_date="2026-07-17"
+            )
+        finally:
+            conn.close()
+
+    def test_full_init_writes_no_rows_after_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            end = datetime.date(2026, 7, 17)
+            rows = [
+                self._quote_row("600000", (end - datetime.timedelta(days=offset)).isoformat())
+                for offset in range(59, -1, -1)
+            ]
+            rows.append(self._quote_row("600000", "2026-07-18"))
+
+            with (
+                patch("stocks.filter.db._conn", side_effect=lambda: sqlite3.connect(database)),
+                patch.object(db, "_fetch_one", return_value=("600000", rows, None)) as fetch,
+                patch("stocks.filter.db._update_lock"),
+            ):
+                self.assertTrue(
+                    db.full_init(
+                        progress=False,
+                        codes=["600000"],
+                        target_date="2026-07-17",
+                    )
+                )
+
+            with _open(database) as conn:
+                dates = [row[0] for row in conn.execute("SELECT trade_date FROM DailyQuote")]
+            self.assertEqual(max(dates), "2026-07-17")
+            self.assertNotIn("2026-07-18", dates)
+            fetch.assert_called_once_with(
+                "600000",
+                db._cutoff_date("2026-07-17"),
+                target_date="2026-07-17",
+            )
+
+    def test_incremental_backfills_new_and_short_history_from_full_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            end = datetime.date(2026, 7, 16)
+
+            def history_rows(code, count, last=end):
+                return [
+                    self._quote_row(
+                        code,
+                        (last - datetime.timedelta(days=offset)).isoformat(),
+                    )
+                    for offset in range(count - 1, -1, -1)
+                ]
+
+            with _open(database) as conn:
+                conn.execute(db.DDL)
+                conn.executemany(
+                    "INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    history_rows("000001", 60)
+                    + history_rows("000004", 10)
+                    + [self._quote_row("000003", "2026-07-16")],
+                )
+
+            calls = []
+
+            def fill(codes, start, conn, table, label, progress, target_date=None):
+                calls.append((list(codes), start, label, target_date))
+                rows = []
+                for code in codes:
+                    if label == "补历史":
+                        rows.extend(history_rows(code, 60, datetime.date(2026, 7, 17)))
+                    else:
+                        rows.append(self._quote_row(code, "2026-07-17"))
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+                conn.commit()
+                return len(codes), 0, []
+
+            with (
+                patch("stocks.filter.db._conn", side_effect=lambda: sqlite3.connect(database)),
+                patch("stocks.filter.db._batch_fetch", side_effect=fill),
+                patch("stocks.filter.db._cutoff_date", return_value="2026-01-01"),
+                patch("stocks.filter.db._update_lock"),
+            ):
+                self.assertTrue(
+                    db.incremental_update(
+                        progress=False,
+                        target_date="2026-07-17",
+                        codes=["000001", "000002", "000004"],
+                    )
+                )
+
+            self.assertIn(
+                (["000002", "000004"], "2026-01-01", "补历史", "2026-07-17"),
+                calls,
+            )
+            self.assertIn(
+                (["000001"], "2026-07-16", "更新", "2026-07-17"),
+                calls,
+            )
+            with _open(database) as conn:
+                retained = conn.execute(
+                    "SELECT COUNT(*) FROM DailyQuote WHERE code='000003'"
+                ).fetchone()[0]
+                latest = conn.execute("SELECT MAX(trade_date) FROM DailyQuote").fetchone()[0]
+            self.assertEqual(retained, 1)
+            self.assertEqual(latest, "2026-07-17")
+
+    def test_incremental_update_rejects_short_history_after_backfill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            end = datetime.date(2026, 7, 16)
+            existing = [
+                self._quote_row(
+                    "000001",
+                    (end - datetime.timedelta(days=offset)).isoformat(),
+                )
+                for offset in range(60)
+            ]
+            with _open(database) as conn:
+                conn.execute(db.DDL)
+                conn.executemany("INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)", existing)
+
+            def fill(codes, start, conn, table, label, progress, target_date=None):
+                rows = []
+                for code in codes:
+                    if label == "补历史":
+                        rows.extend(
+                            self._quote_row(
+                                code,
+                                (end - datetime.timedelta(days=offset)).isoformat(),
+                            )
+                            for offset in range(10)
+                        )
+                        rows.append(self._quote_row(code, "2026-07-17"))
+                    else:
+                        rows.append(self._quote_row(code, "2026-07-17"))
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    rows,
+                )
+                conn.commit()
+                return len(codes), 0, []
+
+            with (
+                patch("stocks.filter.db._conn", side_effect=lambda: sqlite3.connect(database)),
+                patch.object(db, "_batch_fetch", side_effect=fill),
+                patch("stocks.filter.db._cutoff_date", return_value="2026-01-01"),
+                patch("stocks.filter.db._update_lock"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "历史覆盖不足"):
+                    db.incremental_update(
+                        progress=False,
+                        target_date="2026-07-17",
+                        codes=["000001", "000002"],
+                    )
+
+    def test_ensure_data_trims_future_rows_and_returns_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            stamp = Path(tmp) / "stamp"
+            stamp.write_text("2026-07-17", encoding="utf-8")
+            end = datetime.date(2026, 7, 17)
+            rows = [
+                self._quote_row(
+                    "000001",
+                    (end - datetime.timedelta(days=offset)).isoformat(),
+                )
+                for offset in range(59, -1, -1)
+            ]
+            rows.append(self._quote_row("000001", "2026-07-18"))
+
+            with _open(database) as conn:
+                conn.execute(db.DDL)
+                conn.executemany("INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+
+            with (
+                patch("stocks.filter.db._conn", side_effect=lambda: sqlite3.connect(database)),
+                patch("stocks.filter.db._target_date", return_value="2026-07-17"),
+                patch("stocks.filter.db._check_stamp_path", return_value=str(stamp)),
+                patch("stocks.filter.db._update_lock"),
+            ):
+                target = db.ensure_data(progress=False, codes=["000001"])
+
+            self.assertEqual(target, "2026-07-17")
+            with _open(database) as conn:
+                dates = [row[0] for row in conn.execute("SELECT trade_date FROM DailyQuote")]
+            self.assertEqual(max(dates), "2026-07-17")
+            self.assertNotIn("2026-07-18", dates)
+
+    def test_matching_stamp_does_not_skip_new_code_history_backfill(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            stamp = Path(tmp) / "stamp"
+            stamp.write_text("2026-07-17", encoding="utf-8")
+            end = datetime.date(2026, 7, 17)
+            existing_codes = [f"000{number:03d}" for number in range(1, 11)]
+            rows = []
+            for code in existing_codes:
+                rows.extend(
+                    self._quote_row(
+                        code,
+                        (end - datetime.timedelta(days=offset)).isoformat(),
+                    )
+                    for offset in range(60)
+                )
+            with _open(database) as conn:
+                conn.execute(db.DDL)
+                conn.executemany("INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+
+            codes = existing_codes + ["000011"]
+            with (
+                patch("stocks.filter.db._conn", side_effect=lambda: sqlite3.connect(database)),
+                patch("stocks.filter.db._target_date", return_value="2026-07-17"),
+                patch("stocks.filter.db._check_stamp_path", return_value=str(stamp)),
+                patch("stocks.filter.db.incremental_update", return_value=True) as update,
+                patch("stocks.filter.db._update_lock"),
+            ):
+                target = db.ensure_data(progress=False, codes=codes)
+
+            self.assertEqual(target, "2026-07-17")
+            update.assert_called_once_with(
+                False,
+                target_date="2026-07-17",
+                codes=codes,
+            )
+
+    def test_same_day_backfill_only_fetches_short_stock_and_preserves_history_on_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            end = datetime.date(2026, 7, 17)
+            codes = [f"{i:06d}" for i in range(1, 12)]
+            with _open(database) as conn:
+                conn.execute(db.DDL)
+                conn.executemany(
+                    "INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        self._quote_row(code, (end - datetime.timedelta(days=i)).isoformat())
+                        for code in codes for i in range(10 if code == codes[-1] else 60)
+                    ],
+                )
+            with (
+                patch.object(db, "_conn", side_effect=lambda: sqlite3.connect(database)),
+                patch.object(db, "_target_date", return_value=end.isoformat()),
+                patch.object(db, "_check_stamp_path", return_value=str(Path(tmp) / "stamp")),
+                patch.object(db, "_fetch_one", return_value=(codes[-1], [], TimeoutError())) as fetch,
+            ):
+                db.ensure_data(False, codes)
+                fetch.assert_called_once_with(codes[-1], db._cutoff_date(end.isoformat()), target_date=end.isoformat())
+                self.assertEqual(len(db.fetch_quotes_frame(codes[-1])), 10)
+
+    def test_load_all_respects_target_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "quotes.db"
+            with _open(database) as conn:
+                conn.execute(db.DDL)
+                conn.executemany(
+                    "INSERT INTO DailyQuote VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    [
+                        self._quote_row("600000", "2026-07-17"),
+                        self._quote_row("600000", "2026-07-18"),
+                        self._quote_row("600001", "2026-07-16"),
+                    ],
+                )
+
+            with patch("stocks.filter.db._conn", side_effect=lambda: sqlite3.connect(database)):
+                loaded = db.load_all(min_rows=1, target_date="2026-07-17")
+
+            self.assertEqual(loaded["600000"]["trade_date"].tolist(), ["2026-07-17"])
+            self.assertNotIn("600001", loaded)
+
+
+class TestCurrentUniverse(unittest.TestCase):
+    @patch("stocks.filter.db.adata.stock.info.all_code")
+    def test_universe_keeps_names_for_entry_filtering(self, all_code):
+        all_code.return_value = pd.DataFrame(
+            [
+                {"stock_code": "600001", "short_name": "正常股"},
+                {"stock_code": "000001", "short_name": "ST样本"},
+                {"stock_code": "600002", "short_name": "*退市样本"},
+                {"stock_code": "300001", "short_name": None},
+                {"stock_code": "999999", "short_name": "非A股"},
+            ]
+        )
+
+        universe = db.get_current_universe()
+
+        self.assertEqual(
+            universe,
+            {
+                "600001": "正常股",
+                "000001": "ST样本",
+                "600002": "*退市样本",
+                "300001": "",
+            },
+        )
+        self.assertEqual(db._all_codes(), ["600001", "300001"])
 
 
 class TestExchangePatch(unittest.TestCase):

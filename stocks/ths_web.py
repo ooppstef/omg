@@ -119,7 +119,7 @@ def create_app() -> Flask:
 
     @app.get("/api/groups")
     def groups():
-        return _ok({"groups": ths_sync.list_groups()})
+        return _ok({"groups": ths_sync.list_display_groups()})
 
     @app.get("/api/catalog")
     def catalog():
@@ -138,8 +138,11 @@ def create_app() -> Flask:
 
     @app.get("/api/quotes")
     def quotes():
+        groups = ths_sync.list_display_groups()
+        if not groups and ths_sync.get_status()["cache_stale"]:
+            return _ok({})
         group_id = request.args.get("group")
-        group = next((g for g in ths_sync.list_groups() if g["id"] == group_id), None)
+        group = next((g for g in groups if g["id"] == group_id), None)
         symbols = group["symbols"] if group else []
         return _ok(ths_quotes.quotes([*ths_quotes.INDEXES, *symbols]))
 

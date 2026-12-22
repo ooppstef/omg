@@ -85,7 +85,7 @@ def _calculate_strength_scores(excess_returns, amounts):
             return float("nan")
         ratio = amount / median_amount
         multiplier = math.log1p(ratio)
-        return round(excess * (1 + multiplier), 2)
+        return excess * (1 + multiplier)
 
     return pd.Series(
         [calc(excess_returns[i], amounts[i]) for i in excess_returns.index],
@@ -220,10 +220,16 @@ def concept_strength_top10(days=10, top=10, print_result=True, exclude=None):
         day['excess'] = day['change_pct'] - benchmark[date]
         day = day.set_index('code')
         scores = _calculate_strength_scores(day['excess'], day['amount'])
-        # 合并名称和分数，按分数排序取Top
-        day_scores = [(day.loc[code, 'name'], round(scores[code], 1)) for code in scores.index]
-        day_scores.sort(key=lambda x: x[1], reverse=True)
-        daily_top[date] = day_scores[:top]
+        # 先按未舍入分数排序；精确同分再用 code/name 固定次序，最后才展示舍入值。
+        day_scores = [
+            (str(code), str(day.loc[code, 'name']), _finite_float(scores[code]))
+            for code in scores.index
+        ]
+        day_scores = [item for item in day_scores if item[2] is not None]
+        day_scores.sort(key=lambda item: (-item[2], item[0], item[1]))
+        daily_top[date] = [
+            (name, round(score, 1)) for _code, name, score in day_scores[:top]
+        ]
     
     if print_result and daily_top:
         print(f"\n概念板块绝对强度 Top{top} (正=跑赢大盘，负=跑输大盘)")

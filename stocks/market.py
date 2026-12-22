@@ -5,6 +5,7 @@ from threading import RLock
 import adata
 import pandas as pd
 
+from stocks import ths_quotes
 from stocks.stock_models import StockCurrentPrice
 from stocks.util import finite_float
 
@@ -15,6 +16,20 @@ _cache_lock = RLock()
 
 
 def get_market_current_price(stock_codes):
+    if not stock_codes:
+        return []
+    # adata 的两个批量报价源都把 9 开头的代码路由到上海，920 段改用明确的北交所标识。
+    bj = [f"{code}.BJ" for code in stock_codes if code.startswith("920")]
+    if not bj:
+        return _adata_prices(stock_codes)
+    rows = _adata_prices([code for code in stock_codes if not code.startswith("920")])
+    quotes = ths_quotes.quotes(bj)
+    rows.extend(ths_quotes.stock_price(s, quotes[s]) for s in bj if quotes.get(s, {}).get("price"))
+    by_code = {row.code: row for row in rows}
+    return [by_code[code] for code in stock_codes if code in by_code]
+
+
+def _adata_prices(stock_codes):
     if not stock_codes:
         return []
     res_df = adata.stock.market.list_market_current(stock_codes)

@@ -76,6 +76,34 @@ def _assistant_message(msg) -> dict[str, Any]:
     return item
 
 
+def _review_evidence(messages: list[dict]) -> dict:
+    """只取最近一次用户请求后的行情，允许补查替换失败结果。"""
+    evidence = {}
+    names = {}
+    start = next((i + 1 for i in reversed(range(len(messages))) if messages[i]["role"] == "user"), 0)
+    for message in messages[start:]:
+        for call in message.get("tool_calls", []):
+            names[call["id"]] = call["function"]["name"]
+        if message.get("role") != "tool":
+            continue
+        call_id = message["tool_call_id"]
+        name = names.get(call_id)
+        if call_id == "daily_market":
+            evidence.update(json.loads(message["content"]))
+            continue
+        if name not in {"strength", "leaders", "list", "mood", "style", "watch_advice"}:
+            continue
+        result = json.loads(message["content"])
+        if not result.get("ok"):
+            continue
+        if name == "leaders" and name in evidence:
+            # 每条主题线可独立调用一次，保留各池逐票证据。
+            evidence[name]["data"]["leaders"].extend(result["data"]["leaders"])
+        else:
+            evidence[name] = result
+    return evidence
+
+
 def trim_messages(messages: list[dict], keep: int = HISTORY_KEEP) -> list[dict]:
     """保留全部 system + 最近约 keep 条，不拆分当前对话轮次。"""
     system = [m for m in messages if m.get("role") == "system"]
@@ -294,22 +322,26 @@ def _bootstrap(
     return oai, model, messages, research
 
 
-def _deliver_html_review(answer: str) -> Optional[str]:
-    """日复盘落成固定 HTML；短回答/闲聊不落盘。"""
-    from datetime import date
-
-    from stocks import review_html
+def _deliver_html_review(answer: str, messages: list[dict]) -> Optional[str]:
+    """只为本轮日复盘生成 HTML，使用本轮行情的交易日。"""
+    from stocks import review_checks, review_html
 
     if not review_html.should_deliver(answer):
         return None
     try:
-        target = date.today()
-        title = f"A 股日复盘 · 数据日 {target:%Y-%m-%d}"
+        evidence = _review_evidence(messages)
+        target = review_checks.data_day(evidence)
+        if not target:
+            print("（无法确认复盘数据日，未生成 HTML）", file=sys.stderr)
+            return None
+        target_date = review_html.parse_date(target)
+        title = f"A 股日复盘 · 数据日 {target_date:%Y-%m-%d}"
         return str(
             review_html.deliver(
                 answer,
                 title=title,
-                data_date=target,
+                data_date=target_date,
+                evidence=evidence,
             )
         )
     except Exception as exc:
@@ -338,7 +370,7 @@ def run_once(
     daily = bool(loaded and loaded["name"] == "omg-daily-review")
     answer = ask_once(oai, model, messages, research=research, daily=daily)
     if daily:
-        path = _deliver_html_review(answer)
+        path = _deliver_html_review(answer, messages)
         if path:
             return f"已生成 HTML 日复盘：{path}"
     return answer
@@ -431,11 +463,7 @@ def run(
                 continue
             failed_text = None
             request_failed = False
-            review_path = (
-                _deliver_html_review(answer)
-                if loaded and loaded.get("name") == "omg-daily-review"
-                else None
-            )
+            review_path = _deliver_html_review(answer, messages) if daily else None
             if review_path:
                 print(f"助手> 已生成 HTML 日复盘：{review_path}\n")
             else:

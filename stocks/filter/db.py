@@ -5,6 +5,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from functools import wraps
+from pathlib import Path
 from threading import RLock, local
 from zoneinfo import ZoneInfo
 
@@ -13,7 +14,6 @@ import pandas as pd
 from stocks.db import dir_path
 from stocks.paths import data_file, exclusive_file_lock
 from stocks.universe import A_SHARE_CODE_PREFIXES
-from stocks.util import recent_date
 
 # ---------- 配置 ----------
 INIT_DAYS = 200  # 初始化拉取交易日数（约10个月）
@@ -193,27 +193,60 @@ def _safe_exchange_patch():
                 _sc_mod.get_exchange_by_stock_code = original_sc
 
 
-def _all_codes():
-    """全市场股票代码（主板/创业板/科创板，排除ST）。"""
+def get_current_universe():
+    """获取当期 A 股名单 {code: name}，保留 ST/退市 身份供入口显式排除。"""
     with _safe_exchange_patch():
         df = adata.stock.info.all_code()
     if df is None or df.empty:
-        return []
-    codes = []
+        return {}
+
+    universe = {}
     for _, row in df.iterrows():
-        code = str(row["stock_code"])
-        name = str(row.get("short_name", ""))
-        if code.startswith(PREFIXES) and "ST" not in name.upper():
-            codes.append(code)
-    return codes
+        code = str(row.get("stock_code", "")).strip()
+        raw_name = row.get("short_name", "")
+        name = "" if pd.isna(raw_name) else str(raw_name).strip()
+        if code.startswith(PREFIXES):
+            universe[code] = name
+    return universe
 
 
-def _start_date(days):
-    return recent_date(int(days * 1.8))
+def is_excluded_name(name):
+    """当期名单中的 ST/退市 身份不参与筛选。"""
+    text = "" if name is None else str(name).upper()
+    return "ST" in text or "退市" in text
 
 
-def _cutoff_date():
-    return _start_date(INIT_DAYS)
+def _all_codes():
+    """全市场股票代码（主板/创业板/科创板，排除ST/退市）。"""
+    return [
+        code
+        for code, name in get_current_universe().items()
+        if not is_excluded_name(name)
+    ]
+
+
+def _normalize_codes(codes):
+    """去重并统一代码字符串，保持调用方给定顺序。"""
+    if isinstance(codes, str):
+        codes = [codes]
+    return list(
+        dict.fromkeys(
+            str(code).strip()
+            for code in codes
+            if code is not None and str(code).strip()
+        )
+    )
+
+
+def _date_limit(value):
+    """将日期/时间统一为 SQLite 与行情接口使用的 YYYY-MM-DD。"""
+    return str(value)[:10]
+
+
+def _cutoff_date(target_date):
+    """初始化与增量使用相同的历史区间，约 200 个交易日。"""
+    end = datetime.date.fromisoformat(target_date)
+    return (end - datetime.timedelta(days=int(INIT_DAYS * 1.8))).isoformat()
 
 
 # ---------- 拉取 ----------
@@ -265,10 +298,13 @@ def _sanitize_quote_frame(frame):
     return out.reset_index(drop=True)
 
 
-def _fetch_one(code, start):
-    """拉取单只股票日线，返回 (code, rows, error)。"""
+def _fetch_one(code, start, target_date=None):
+    """拉取单只股票日线，返回 (code, rows, error)，可限制目标交易日上限。"""
     try:
-        df = adata.stock.market.get_market(stock_code=code, start_date=start)
+        kwargs = {"stock_code": code, "start_date": start}
+        if target_date is not None:
+            kwargs["end_date"] = _date_limit(target_date)
+        df = adata.stock.market.get_market(**kwargs)
         if df is None or df.empty:
             return code, [], None
         frame = df.copy()
@@ -279,6 +315,8 @@ def _fetch_one(code, start):
             if column not in frame.columns:
                 frame[column] = None
         valid = _sanitize_quote_frame(frame)
+        if target_date is not None:
+            valid = valid.loc[valid["trade_date"] <= _date_limit(target_date)]
         rows = [
             tuple(None if pd.isna(value) else value for value in values)
             for values in valid.loc[:, _QUOTE_COLUMNS].itertuples(
@@ -291,9 +329,14 @@ def _fetch_one(code, start):
         return code, [], e
 
 
-def _batch_fetch(codes, start, conn, table, label, progress):
-    """并发拉取写入，返回 (成功数, 失败数, 失败样本)。"""
+def _batch_fetch(codes, start, conn, table, label, progress, target_date=None):
+    """并发拉取写入，返回 (成功数, 失败数, 失败样本)，禁止写入目标日之后的行。"""
     table = _quote_table_name(table)
+    target_date = _date_limit(target_date) if target_date is not None else None
+    if target_date is not None:
+        conn.execute(f"DELETE FROM {table} WHERE trade_date > ?", (target_date,))
+        conn.commit()
+
     total = len(codes)
     done = ok = fail = 0
     fail_samples = []
@@ -301,14 +344,25 @@ def _batch_fetch(codes, start, conn, table, label, progress):
     sql = f"INSERT OR REPLACE INTO {table} VALUES (?,?,?,?,?,?,?,?,?,?)"
     last_dates = dict(conn.execute(f"SELECT code, MAX(trade_date) FROM {table} GROUP BY code"))
 
+    def fetch(code, fetch_start):
+        if target_date is None:
+            return _fetch_one(code, fetch_start)
+        return _fetch_one(code, fetch_start, target_date=target_date)
+
+    def within_target(rows):
+        if target_date is None:
+            return rows
+        return [row for row in rows if _date_limit(row[1]) <= target_date]
+
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         futs = {
-            pool.submit(_fetch_one, c, min(start, last_dates.get(c, start))): c
+            pool.submit(fetch, c, min(start, last_dates.get(c, start))): c
             for c in codes
         }
         for fut in as_completed(futs):
             done += 1
             code, rows, err = fut.result()
+            rows = within_target(rows)
             if not err and rows and code in last_dates:
                 overlap = next((row for row in rows if row[1] == last_dates[code]), None)
                 previous = conn.execute(
@@ -321,7 +375,10 @@ def _batch_fetch(codes, start, conn, table, label, progress):
                         f"SELECT MIN(trade_date), COUNT(*) FROM {table} WHERE code=?", (code,)
                     ).fetchone()
                     expected_end = rows[-1][1]
-                    code, rows, err = _fetch_one(code, first)
+                    # 补历史已经从区间起点拉取，直接使用完整结果，避免从旧首日重拉丢掉补入段。
+                    if rows[0][1] > first:
+                        code, rows, err = fetch(code, first)
+                        rows = within_target(rows)
                     if not err and (
                         len(rows) < count or rows[0][1] > first or rows[-1][1] < expected_end
                     ):
@@ -424,25 +481,41 @@ def _require_coverage(
     return latest, count, ratio
 
 
+def _history_qualified_codes(
+    conn,
+    table="DailyQuote",
+    min_rows=HISTORY_MIN_ROWS,
+    target_date=None,
+):
+    """返回在目标日上限内达到最少历史行数的代码集合。"""
+    table = _quote_table_name(table)
+    query = (
+        f"SELECT code FROM {table} "  # nosec
+        f"WHERE {_VALID_QUOTE_SQL} "
+    )
+    params = []
+    if target_date is not None:
+        query += "AND trade_date <= ? "
+        params.append(_date_limit(target_date))
+    query += "GROUP BY code HAVING COUNT(DISTINCT trade_date) >= ?"
+    params.append(min_rows)
+    return {str(row[0]) for row in conn.execute(query, params)}
+
+
 def _check_history_coverage(
     conn,
     expected,
     table="DailyQuote",
     min_rows=HISTORY_MIN_ROWS,
+    target_date=None,
 ):
-    table = _quote_table_name(table)
     expected_codes = {str(code) for code in expected}
-    # SQLite cannot bind identifiers; table has passed the allowlist.
-    query = (
-        f"SELECT code FROM {table} "  # nosec
-        f"WHERE {_VALID_QUOTE_SQL} "
-        "GROUP BY code "
-        "HAVING COUNT(DISTINCT trade_date) >= ?"
+    qualified_codes = _history_qualified_codes(
+        conn,
+        table=table,
+        min_rows=min_rows,
+        target_date=target_date,
     )
-    qualified_codes = {
-        str(row[0])
-        for row in conn.execute(query, (min_rows,))
-    }
     count = len(expected_codes & qualified_codes)
     ratio = count / len(expected_codes) if expected_codes else 0
     return count, ratio
@@ -471,10 +544,16 @@ def _target_date():
     return dates[-1]
 
 
-def _latest_date():
-    """DB 中最新 trade_date，无数据返回 None。"""
+def _latest_date(target_date=None):
+    """DB 中最新 trade_date，无数据返回 None；可按目标日上限读取。"""
     with _connect() as c:
-        row = c.execute("SELECT MAX(trade_date) FROM DailyQuote").fetchone()
+        if target_date is None:
+            row = c.execute("SELECT MAX(trade_date) FROM DailyQuote").fetchone()
+        else:
+            row = c.execute(
+                "SELECT MAX(trade_date) FROM DailyQuote WHERE trade_date <= ?",
+                (_date_limit(target_date),),
+            ).fetchone()
     return row[0] if row and row[0] else None
 
 
@@ -482,18 +561,23 @@ def _latest_date():
 
 
 @_serialized_update
-def full_init(progress=True, codes=None):
-    """全量初始化，写临时表后原子替换。"""
+def full_init(progress=True, codes=None, target_date=None):
+    """全量初始化，写临时表后原子替换，并遵守目标交易日上限。"""
     _init_table()
-    codes = codes if codes is not None else _all_codes()
+    if target_date is None:
+        target_date = _target_date()
+    if target_date is None:
+        raise RuntimeError("无法获取目标交易日（网络异常），请检查网络后重试")
+    target_date = _date_limit(target_date)
+    codes = _normalize_codes(codes if codes is not None else _all_codes())
     if not codes:
         print("获取股票列表失败")
         return False
 
-    start = _start_date(INIT_DAYS)
+    start = _cutoff_date(target_date)
     total = len(codes)
     if progress:
-        print(f"全量初始化: {total} 只，起始 {start}")
+        print(f"全量初始化: {total} 只，起始 {start}，目标日 {target_date}")
 
     conn = _conn()
     conn.execute("DROP TABLE IF EXISTS DailyQuote_tmp")
@@ -502,15 +586,26 @@ def full_init(progress=True, codes=None):
 
     try:
         ok, fail, samples = _batch_fetch(
-            codes, start, conn, "DailyQuote_tmp", "初始化", progress
+            codes,
+            start,
+            conn,
+            "DailyQuote_tmp",
+            "初始化",
+            progress,
+            target_date=target_date,
         )
         latest, count, ratio = _require_coverage(
-            conn, codes, "DailyQuote_tmp", INIT_COVERAGE_GATE
+            conn,
+            codes,
+            "DailyQuote_tmp",
+            INIT_COVERAGE_GATE,
+            expected_date=target_date,
         )
         history_count, history_ratio = _check_history_coverage(
             conn,
             codes,
             table="DailyQuote_tmp",
+            target_date=target_date,
         )
         if history_ratio < INIT_COVERAGE_GATE:
             raise RuntimeError(
@@ -540,18 +635,20 @@ def full_init(progress=True, codes=None):
 
 @_serialized_update
 def incremental_update(progress=True, target_date=None, codes=None):
-    """增量更新，写临时表后原子替换。"""
-    last = _latest_date()
+    """增量更新，写临时表后原子替换，并遵守目标交易日上限。"""
     if target_date is None:
         target_date = _target_date()
     if target_date is None:
         raise RuntimeError("无法获取目标交易日（网络异常），请检查网络后重试")
-    codes = codes if codes is not None else _all_codes()
+    target_date = _date_limit(target_date)
+    codes = _normalize_codes(codes if codes is not None else _all_codes())
     if not codes:
         print("获取股票列表失败")
         return False
+
+    last = _latest_date(target_date)
     if last is None:
-        if not full_init(progress, codes=codes):
+        if not full_init(progress, codes=codes, target_date=target_date):
             return False
         with _connect() as conn:
             _require_coverage(
@@ -560,42 +657,65 @@ def incremental_update(progress=True, target_date=None, codes=None):
                 expected_date=target_date,
             )
         return True
-    if last >= target_date:
-        with _connect() as conn:
-            _, _, ratio = _check_coverage(
-                conn,
-                codes,
-                expected_date=target_date,
-            )
-        if ratio >= COVERAGE_GATE:
-            if progress:
-                print(f"日线数据已达到目标交易日 {target_date}")
-            return True
 
     total = len(codes)
     if progress:
-        print(f"增量更新: {total} 只，从 {last} 补齐")
+        print(f"增量更新: {total} 只，从 {last} 补齐，目标日 {target_date}")
 
     conn = _conn()
     conn.execute("DROP TABLE IF EXISTS DailyQuote_tmp")
     conn.execute(DDL.replace("DailyQuote", "DailyQuote_tmp"))
-    conn.execute("INSERT INTO DailyQuote_tmp SELECT * FROM DailyQuote")
+    cutoff = _cutoff_date(target_date)
+    conn.execute(
+        "INSERT INTO DailyQuote_tmp SELECT * FROM DailyQuote WHERE trade_date BETWEEN ? AND ?",
+        (cutoff, target_date),
+    )
     conn.commit()
 
     try:
-        ok, fail, samples = _batch_fetch(
-            codes, last, conn, "DailyQuote_tmp", "更新", progress
-        )
+        qualified = _history_qualified_codes(conn, "DailyQuote_tmp")
+        backfill_codes = [code for code in codes if code not in qualified]
+        current = set()
+        if last == target_date:
+            current = {
+                row[0] for row in conn.execute(
+                    f"SELECT code FROM DailyQuote_tmp WHERE trade_date = ? AND {_VALID_QUOTE_SQL}",
+                    (target_date,),
+                )
+            }
+        update_codes = [code for code in codes if code in qualified and code not in current]
+
+        ok = fail = 0
+        samples = []
+        # 保留已有历史。复权变动由 _batch_fetch 的重叠日校验处理。
+        for group, start, label in ((backfill_codes, cutoff, "补历史"), (update_codes, last, "更新")):
+            if not group:
+                continue
+            batch_ok, batch_fail, batch_samples = _batch_fetch(
+                group, start, conn, "DailyQuote_tmp", label, progress, target_date=target_date,
+            )
+            ok += batch_ok
+            fail += batch_fail
+            samples.extend(batch_samples)
+
         latest, count, ratio = _require_coverage(
             conn,
             codes,
             "DailyQuote_tmp",
             expected_date=target_date,
         )
-        # 清理过期数据
-        cutoff = _cutoff_date()
-        conn.execute("DELETE FROM DailyQuote_tmp WHERE trade_date < ?", (cutoff,))
-        conn.commit()
+        history_count, history_ratio = _check_history_coverage(
+            conn,
+            codes,
+            table="DailyQuote_tmp",
+            target_date=target_date,
+        )
+        if history_ratio < COVERAGE_GATE:
+            raise RuntimeError(
+                "增量更新后历史覆盖不足: "
+                f"仅 {history_count}/{len(codes)} 只达到 {HISTORY_MIN_ROWS} 行 "
+                f"({history_ratio:.1%})"
+            )
         if progress:
             print(f"  最新交易日 {latest} 覆盖 {count}/{total} ({ratio:.1%})")
 
@@ -608,8 +728,8 @@ def incremental_update(progress=True, target_date=None, codes=None):
         conn.close()
 
     if progress:
-        _print_failures(fail, samples, total)
-        print(f"增量更新完成 (成功 {ok}/{total})")
+        _print_failures(fail, samples, ok + fail)
+        print(f"增量更新完成 (成功 {ok}/{ok + fail})")
     return True
 
 
@@ -631,102 +751,47 @@ def _stamp_matches_target(stamp_value, target_date, latest_date):
 
 
 @_serialized_update
-def ensure_data(progress=True):
-    """确保数据可用且最新。按目标交易日记录检查时间戳。"""
-    import os
-
-    stamp = _check_stamp_path()
+def ensure_data(progress=True, codes=None):
+    """确保数据可用且最新，按目标交易日记录检查时间戳，并返回目标交易日。"""
     _init_table()
     target = _target_date()
     if target is None:
         raise RuntimeError("无法获取目标交易日（网络异常），请检查网络后重试")
-
-    latest = _latest_date()
-    codes = _all_codes()
+    target = _date_limit(target)
+    codes = _normalize_codes(codes if codes is not None else _all_codes())
     if not codes:
         raise RuntimeError("获取股票列表失败，无法验证数据完整性")
 
-    if latest is not None:
-        with _connect() as conn:
-            history_count, history_ratio = _check_history_coverage(conn, codes)
-        if history_ratio < INIT_COVERAGE_GATE:
-            if progress:
-                print(
-                    f"仅 {history_count}/{len(codes)} 只股票具备 "
-                    f"{HISTORY_MIN_ROWS} 行历史，开始全量重建..."
-                )
-            if not full_init(progress, codes=codes):
-                raise RuntimeError("全量重建历史数据失败")
-            latest = _latest_date()
-            if latest is None or latest < target:
-                raise RuntimeError(f"全量重建后仍未达到目标交易日 {target}")
-            with _connect() as conn:
-                history_count, history_ratio = _check_history_coverage(conn, codes)
-            if history_ratio < INIT_COVERAGE_GATE:
-                raise RuntimeError(
-                    f"全量重建后历史数据覆盖仍不足: {history_count}/{len(codes)}"
-                )
+    stamp = Path(_check_stamp_path())
+    latest = _latest_date(target)
+    with _connect() as conn:
+        history_count, history_ratio = _check_history_coverage(conn, codes, target_date=target)
+        _, count, ratio = _check_coverage(conn, codes, expected_date=target)
+        if latest == target and ratio >= COVERAGE_GATE and history_ratio >= INIT_COVERAGE_GATE:
+            # 已尝试补齐但上市不足 60 日的股票，当天不反复拉取。名单新增代码仍需补数。
+            checked = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else None
+            complete = history_count == len(codes)
+            if not complete and _stamp_matches_target(checked, target, latest):
+                present = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT code FROM DailyQuote WHERE trade_date <= ?", (target,)
+                )}
+                complete = present.issuperset(codes)
+            if complete:
+                conn.execute("DELETE FROM DailyQuote WHERE trade_date > ?", (target,))
+                if progress:
+                    print(f"日线已更新至 {target}，覆盖 {count}/{len(codes)} 只")
+                return target
 
-    stamp_value = None
-    if os.path.exists(stamp):
-        with open(stamp, encoding="utf-8") as f:
-            stamp_value = f.read().strip()
-    if _stamp_matches_target(stamp_value, target, latest):
-        with _connect() as conn:
-            _, _, ratio = _check_coverage(
-                conn,
-                codes,
-                expected_date=target,
-            )
-        if ratio >= COVERAGE_GATE:
-            if progress:
-                print(f"目标交易日 {target} 已检查，跳过")
-            return
-
-    if latest is None:
-        if not full_init(progress, codes=codes):
+    if latest is None or history_ratio < INIT_COVERAGE_GATE:
+        if progress:
+            print(f"具备 {HISTORY_MIN_ROWS} 行历史的股票 {history_count}/{len(codes)}，开始全量初始化")
+        if not full_init(progress, codes=codes, target_date=target):
             raise RuntimeError("初始化历史数据失败")
-        latest = _latest_date()
-        if latest is None or latest < target:
-            raise RuntimeError(f"初始化后仍未达到目标交易日 {target}")
+    elif not incremental_update(progress, target_date=target, codes=codes):
+        raise RuntimeError(f"更新目标交易日 {target} 失败")
 
-    if latest < target:
-        if progress:
-            print(f"数据落后，目标交易日 {target}，开始增量更新...")
-        if not incremental_update(progress, target_date=target, codes=codes):
-            raise RuntimeError(f"更新目标交易日 {target} 失败")
-        updated = _latest_date()
-        if updated is None or updated < target:
-            raise RuntimeError(f"更新后仍未达到目标交易日 {target}")
-        with open(stamp, "w", encoding="utf-8") as f:
-            f.write(target)
-        return
-
-    # 日期最新，检查覆盖率（分母用全市场应有数，防止残缺库自我验证100%）
-    expected = len(codes)
-    conn = _conn()
-    try:
-        latest, count, ratio = _check_coverage(
-            conn,
-            codes,
-            expected_date=target,
-        )
-    finally:
-        conn.close()
-
-    if ratio < COVERAGE_GATE:
-        if progress:
-            print(
-                f"覆盖 {count}/{expected} ({ratio:.1%})，低于 {COVERAGE_GATE:.0%}，增量补齐"
-            )
-        if not incremental_update(progress, target_date=target, codes=codes):
-            raise RuntimeError(f"补齐目标交易日 {target} 失败")
-    else:
-        if progress:
-            print("日线数据已是最新")
-
-    with open(stamp, "w", encoding="utf-8") as f:
-        f.write(target)
+    stamp.write_text(target, encoding="utf-8")
+    return target
 
 
 def fetch_quotes_frame(code, start=None, end=None):
@@ -760,18 +825,22 @@ def fetch_quotes(code, start):
     return _sanitize_quote_frame(frame), None
 
 
-def load_all(min_rows=60):
-    """加载全部日线，返回 {code: DataFrame}，过滤不足 min_rows 的。"""
-    conn = _conn()
-    try:
-        df = pd.read_sql("SELECT * FROM DailyQuote ORDER BY code, trade_date", conn)
-    finally:
-        conn.close()
+def load_all(min_rows=HISTORY_MIN_ROWS, target_date=None):
+    """按代码加载日线。指定筛选日时排除停牌或未更新至该日的股票。"""
+    query = "SELECT * FROM DailyQuote"
+    params = []
+    if target_date is not None:
+        query += " WHERE trade_date <= ?"
+        target_date = _date_limit(target_date)
+        params.append(target_date)
+    query += " ORDER BY code, trade_date"
+    with _connect() as conn:
+        df = pd.read_sql(query, conn, params=params)
     df = _sanitize_quote_frame(df)
     if df.empty:
         return {}
     return {
         code: group.reset_index(drop=True)
         for code, group in df.groupby("code")
-        if len(group) >= min_rows
+        if len(group) >= min_rows and (target_date is None or group["trade_date"].iat[-1] == target_date)
     }

@@ -13,6 +13,7 @@ from stocks.etf import (
     STATES,
     _scale_em_price,
     _normalize_etf_frame,
+    analyze_one,
     build_comment,
     build_reason_block,
     classify_etf,
@@ -32,6 +33,22 @@ def _series(values, start="2024-01-01"):
     return pd.Series(values, index=idx, dtype=float)
 
 
+def _session_frame(dates):
+    close = [1.0] * len(dates)
+    close[-1] = 1.02
+    return pd.DataFrame(
+        {
+            "trade_date": dates.strftime("%Y-%m-%d"),
+            "open": [1.05] * len(dates),
+            "high": [1.06] * len(dates),
+            "low": [0.99] * len(dates),
+            "close": close,
+            "amount": [1e8] * len(dates),
+            "change_pct": [0.0] * len(dates),
+        }
+    )
+
+
 class TestUniverse(unittest.TestCase):
     def test_load_universe_has_reps(self):
         rows = load_universe()
@@ -40,6 +57,11 @@ class TestUniverse(unittest.TestCase):
         self.assertIn("theme", rows[0])
         codes = [r["code"] for r in rows]
         self.assertEqual(len(codes), len(set(codes)))
+        by_code = {r["code"]: r for r in rows}
+        self.assertEqual(by_code["159814"]["theme"], "创业板大盘")
+        self.assertEqual(by_code["159814"]["name"], "创业大盘ETF西部利得")
+        self.assertEqual(by_code["159638"]["theme"], "航空航天科技")
+        self.assertEqual(by_code["159638"]["name"], "航空航天ETF嘉实")
 
 
 class TestFeaturesAndState(unittest.TestCase):
@@ -207,6 +229,16 @@ class TestFeaturesAndState(unittest.TestCase):
         self.assertEqual(meta["change_source"], CHANGE_SOURCE_EM_SPOT)
         self.assertEqual(str(out.iloc[-1]["trade_date"]), "2026-07-21")
         self.assertAlmostEqual(float(out.iloc[-1]["change_pct"]), -1.62)
+
+    def test_spot_does_not_calculate_one_day_return_from_an_older_close(self):
+        frame = pd.DataFrame([{"trade_date": "2026-07-17", "close": 1.0}])
+        spot = {"trade_date": "2026-07-21", "close": 1.02}
+        with patch("stocks.etf.fetch_etf_spot_em", return_value=spot):
+            out, _ = ensure_etf_as_of(frame, "512690", "2026-07-21")
+            self.assertTrue(pd.isna(out.iloc[-1]["change_pct"]))
+            spot["prev_close"] = 1.01
+            out, _ = ensure_etf_as_of(frame, "512690", "2026-07-21")
+            self.assertAlmostEqual(out.iloc[-1]["change_pct"], (1.02 / 1.01 - 1) * 100)
 
     def test_ensure_etf_as_of_trims_rows_after_target(self):
         frame = pd.DataFrame(
@@ -517,6 +549,49 @@ class TestFeaturesAndState(unittest.TestCase):
 
 
 class TestSessionPath(unittest.TestCase):
+    def test_analyze_one_verifies_previous_bar_against_benchmark_calendar(self):
+        dates = pd.bdate_range("2026-01-01", periods=80)
+        frame = _session_frame(dates)
+        bench_close = pd.Series(1.0, index=dates)
+
+        with patch("stocks.etf.fetch_etf_frame", return_value=frame):
+            row = analyze_one(
+                {"code": "512010", "name": "测试ETF"},
+                bench_close,
+                "2025-01-01",
+            )
+
+        self.assertEqual(row["session_path"]["path_status"], "ok")
+        self.assertAlmostEqual(row["session_path"]["open_pct"], 5.0)
+
+    def test_analyze_one_without_benchmark_calendar_leaves_previous_close_missing(self):
+        dates = pd.bdate_range("2026-01-01", periods=80)
+        frame = _session_frame(dates)
+        with patch("stocks.etf.fetch_etf_frame", return_value=frame):
+            row = analyze_one(
+                {"code": "512010", "name": "测试ETF"},
+                pd.Series(dtype=float),
+                "2025-01-01",
+            )
+        self.assertEqual(row["session_path"]["path_status"], "ohl_missing")
+        self.assertIsNone(row["session_path"]["open_pct"])
+
+    def test_analyze_one_does_not_use_older_close_when_previous_session_missing(self):
+        dates = pd.bdate_range("2026-01-01", periods=80)
+        frame = _session_frame(dates.delete(-2))
+        bench_close = pd.Series(1.0, index=dates)
+
+        with patch("stocks.etf.fetch_etf_frame", return_value=frame):
+            row = analyze_one(
+                {"code": "512010", "name": "测试ETF"},
+                bench_close,
+                "2025-01-01",
+            )
+
+        self.assertEqual(row["session_path"]["path_status"], "ohl_missing")
+        self.assertIsNone(row["session_path"]["open_pct"])
+        self.assertIsNone(row["session_path"]["path_label"])
+
     def test_gaokai_dizou(self):
         path = session_path_from_bar(
             open_=1.05, high=1.06, low=1.00, close=1.01, prev_close=1.00
@@ -637,6 +712,7 @@ class TestSessionPath(unittest.TestCase):
         mock_spot.return_value = {
             "code": "512010",
             "name": "医药",
+            "prev_close": 1.0,
             "open": 1.03,
             "high": 1.08,
             "low": 1.01,
@@ -648,6 +724,7 @@ class TestSessionPath(unittest.TestCase):
         out, meta = ensure_etf_as_of(frame, "512010", "2026-08-10")
         self.assertFalse(meta["patched"])
         self.assertTrue(meta["ohl_patched"])
+        self.assertEqual(meta["prev_close"], 1.0)
         self.assertEqual(meta["change_source"], CHANGE_SOURCE_ADATA)
         last = out.iloc[-1]
         self.assertAlmostEqual(float(last["close"]), 1.04)

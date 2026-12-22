@@ -5,7 +5,6 @@ import numpy as np
 import pandas as pd
 
 from stocks.style import (
-    STATES,
     STATE_TECH,
     STATE_SMALL,
     STATE_LARGE,
@@ -39,6 +38,24 @@ class TestStyleFeatures(unittest.TestCase):
 
         self.assertTrue(feat["ok"])
         self.assertTrue(math.isfinite(feat["ret5_kc50"]))
+
+    def test_style_classification_keeps_common_dates_across_four_indices(self):
+        n = 80
+        base = _idx(np.linspace(1.0, 1.1, n))
+        hs300 = base.drop(base.index[10])
+
+        feat = compute_style_features(
+            {
+                "hs300": hs300,
+                "zz1000": base,
+                "kc50": base,
+                "dividend": base,
+            }
+        )
+
+        self.assertTrue(feat["ok"])
+        self.assertEqual(len(feat["frame"]), n - 1)
+        self.assertNotIn(base.index[10], feat["frame"].index)
 
     def test_compute_relative(self):
         n = 80

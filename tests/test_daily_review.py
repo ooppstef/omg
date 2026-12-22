@@ -29,7 +29,12 @@ class TestDailyReview(unittest.TestCase):
             patch.object(ths_sync, "fetch_self_stocks", return_value=None) as cloud,
             patch.object(ana, "concept_strength_top10", return_value={day: rows}) as hot,
             patch.object(market, "get_index_current_price", return_value=quote) as index,
-            patch.object(watch_list, "get_watch_list_current_price", return_value=[quote]) as watch,
+            patch.object(watch_list, "get_stock_list", return_value=[
+                SimpleNamespace(code="600000", exchange="SH")
+            ]) as watch,
+            patch("stocks.ths_quotes.quotes", return_value={
+                "600000.SH": {"name": "样本", "price": 10, "pct": 1, "amount": 100, "as_of": day}
+            }) as quotes,
             patch.object(watch_advice, "_fetch_tech_for_code", return_value=({}, None)),
             patch("stocks.tags.industry_by_code", return_value={}),
             patch("stocks.tags.concepts_by_code", return_value={}) as tags,
@@ -42,7 +47,8 @@ class TestDailyReview(unittest.TestCase):
             cloud.assert_called_once()
             self.assertIn("my_list.txt", result["list"]["data"]["watch_source"])
             self.assertEqual(result["list"]["data"]["watch_source"], result["watch_advice"]["data"]["watch_source"])
-            watch.assert_called_once_with(print_result=False)
+            watch.assert_called_once_with(watch_list.ListType.WATCH)
+            quotes.assert_called_once_with(["600000.SH"])
             self.assertFalse(review_data.active())
             self.assertEqual(tools.call("hot", {"days": 10, "top": 10}), result["hot"])
             self.assertFalse(tools.call("hot", {"days": True})["ok"])
@@ -51,8 +57,23 @@ class TestDailyReview(unittest.TestCase):
             self.assertEqual(watch.call_count, 2)
             self.assertEqual(index.call_count, 6)
 
+    def test_local_review_keeps_beijing_symbols_even_before_base_initialization(self):
+        with (
+            review_data.snapshot(),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=None),
+            patch("stocks.list_parser.get_section_by_name", return_value=["920978.BJ"]),
+            patch("stocks.db.search_base_by_code", return_value=None),
+            patch("stocks.ths_quotes.quotes", return_value={
+                "920978.BJ": {"price": 12, "as_of": "2026-12-21T15:00:00+08:00"}
+            }) as fetch,
+        ):
+            result = tools._review_watchlist()
+        fetch.assert_called_once_with(["920978.BJ"])
+        self.assertEqual(result["watchlist"][0].market, "BJ")
+        self.assertEqual(result["watchlist"][0].price, 12)
+
     def test_daily_tools_use_one_cloud_list_and_separate_non_equities(self):
-        symbols = ["000001.SZ", "000001.ZS", "510300.SHETF", "600519.SH"]
+        symbols = ["000001.SZ", "000001.ZS", "510300.SHETF", "920978.BJ", "600519.SH"]
         quotes = {s: {"name": s, "price": 11, "pct": 1.2} for s in symbols[:-1]}
         with (
             patch.object(daily_review, "MARKET_TOOLS", ("watch_advice", "list")),
@@ -61,7 +82,7 @@ class TestDailyReview(unittest.TestCase):
             patch.object(market, "get_index_current_price", return_value=None),
             patch.object(ana, "concept_strength_top10", return_value={}),
             patch.object(watch_advice, "analyze", return_value={"items": []}) as analyze,
-            patch.object(watch_list, "get_watch_list_current_price") as local,
+            patch.object(watch_list, "get_stock_list") as local,
         ):
             result = daily_review.collect()
         cloud.assert_called_once()
@@ -69,10 +90,33 @@ class TestDailyReview(unittest.TestCase):
         local.assert_not_called()
         data = result["list"]["data"]
         self.assertEqual(data["watch_source"], "同花顺 · 我的自选")
-        self.assertEqual([r["code"] for r in data["watchlist"]], ["000001", "600519"])
-        self.assertIsNone(data["watchlist"][1]["price"])
+        self.assertEqual(data["quote_source"], "腾讯行情")
+        self.assertEqual([r["code"] for r in data["watchlist"]], ["000001", "920978", "600519"])
+        self.assertEqual([r["market"] for r in data["watchlist"]], ["SZ", "BJ", "SH"])
+        self.assertIsNone(data["watchlist"][2]["price"])
+        self.assertIn("600519.SH 行情缺失", data["errors"])
         self.assertEqual(set(data["other_instruments"]), {"000001.ZS", "510300.SHETF"})
-        self.assertEqual([s.code for s in analyze.call_args.kwargs["watch_rows"]], ["000001", "600519"])
+        self.assertEqual([s.code for s in analyze.call_args.kwargs["watch_rows"]], ["000001", "920978", "600519"])
+        self.assertEqual(analyze.call_args.kwargs["watch_rows"][1].market, "BJ")
+
+    def test_partial_watch_quotes_only_retry_missing_symbol(self):
+        symbols = ["600519.SH", "920978.BJ"]
+        with (
+            review_data.snapshot(),
+            patch.object(daily_review, "MARKET_TOOLS", ("list",)),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=symbols) as cloud,
+            patch.object(market, "get_index_current_price", return_value={"price": 1}),
+            patch("stocks.ths_quotes.quotes", side_effect=[
+                {"600519.SH": {"price": 1500}}, {"920978.BJ": {"price": 14}}
+            ]) as fetch,
+        ):
+            first = daily_review.collect()["list"]
+            self.assertEqual(first["data"]["errors"], ["920978.BJ 行情缺失"])
+            second = tools.call("list")
+        cloud.assert_called_once()
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], [symbols, ["920978.BJ"]])
+        self.assertEqual([r["price"] for r in second["data"]["watchlist"]], [1500, 14])
+        self.assertTrue(tools.complete(second))
 
     def test_empty_cloud_and_fetch_failure_never_load_the_file(self):
         with (
@@ -80,7 +124,7 @@ class TestDailyReview(unittest.TestCase):
             patch.object(ths_sync, "fetch_self_stocks", side_effect=[[], ths_sync.THSSyncError("登录失败")]),
             patch.object(market, "get_index_current_price", return_value=None),
             patch.object(ana, "concept_strength_top10", return_value={}),
-            patch.object(watch_list, "get_watch_list_current_price") as local,
+            patch.object(watch_list, "get_stock_list") as local,
         ):
             empty = daily_review.collect()
             failed = daily_review.collect()
@@ -138,6 +182,51 @@ class TestDailyReview(unittest.TestCase):
             hot.assert_called_once()
             self.assertTrue(tools.call("hot")["ok"])
             self.assertEqual(hot.call_count, 2)
+
+    def test_retry_only_the_watch_stock_with_a_failed_snapshot(self):
+        calls = []
+
+        def fetch(code, *, start):
+            calls.append(code)
+            if code == "600000" and calls.count(code) == 1:
+                return None, "kline:timeout"
+            return {"as_of": "2026-12-21"}, None
+
+        with (
+            review_data.snapshot(),
+            patch.object(daily_review, "MARKET_TOOLS", ("watch_advice",)),
+            patch.object(tools, "_review_watchlist", return_value={
+                "watch_source": "自选", "quote_source": "腾讯行情",
+                "watchlist": [{"code": "600000", "price": 10}, {"code": "000001", "price": 20}],
+            }),
+            patch.object(ana, "concept_strength_top10", return_value={"2026-12-21": [("行业", 1.0)]}),
+            patch.object(market, "get_index_current_price", return_value={"price": 1}),
+            patch.object(watch_advice, "_fetch_tech_for_code", side_effect=fetch),
+            patch("stocks.tags.industry_by_code", return_value={}),
+            patch("stocks.tags.concepts_by_code", return_value={}),
+        ):
+            first = daily_review.collect()["watch_advice"]
+            self.assertEqual(first["data"]["items"][0]["errors"], ["kline:timeout"])
+            self.assertFalse(tools.complete(first))
+            self.assertTrue(tools.complete(tools.call("watch_advice")))
+        self.assertCountEqual(calls, ["600000", "600000", "000001"])
+
+    def test_mood_fallback_keeps_n_days_and_can_retry_the_target(self):
+        ok = {"zt": [{"连板数": 1}], "dt": [], "zb": [], "prev": [], "errors": []}
+        with (
+            patch.object(mood, "_recent_calendar_dates", return_value=["20261222", "20261221", "20261218"]),
+            patch.object(mood, "fetch_pools_for_date", side_effect=[
+                {**ok, "errors": ["zt:TimeoutError"]}, ok, ok, ok, ok,
+            ]),
+        ):
+            first = tools.call("mood", {"days": 2})
+            self.assertEqual([r["trade_date"] for r in first["data"]], ["2026-12-18", "2026-12-21"])
+            self.assertEqual(first["data"][-1]["target_trade_date"], "2026-12-22")
+            self.assertIn("zt:TimeoutError", first["data"][-1]["errors"][0])
+            self.assertFalse(tools.complete(first))
+            second = tools.call("mood", {"days": 2})
+            self.assertEqual(second["data"][-1]["trade_date"], "2026-12-22")
+            self.assertTrue(tools.complete(second))
 
     def test_rotation_summary_does_not_truncate_cached_details(self):
         rows = [{"score": n} for n in range(14, 0, -1)]
@@ -228,10 +317,31 @@ class TestDailyReview(unittest.TestCase):
         with (
             patch.object(chat, "llm_client", return_value=(None, "test")),
             patch.object(chat, "ask_once", return_value="答复") as ask,
-            patch.object(chat, "_deliver_html_review", return_value=None),
+            patch.object(chat, "_deliver_html_review", return_value=None) as deliver,
             patch("builtins.input", side_effect=["今日复盘", "解释下风格", "做个复盘", "exit"]),
             redirect_stdout(io.StringIO()),
             redirect_stderr(io.StringIO()),
         ):
             self.assertEqual(chat.run(), 0)
         self.assertEqual([c.kwargs["daily"] for c in ask.call_args_list], [True, False, True])
+        self.assertEqual(deliver.call_count, 2)
+
+    def test_discard_failures_removes_degraded_results_but_keeps_success(self):
+        calls = {"bad": 0, "good": 0}
+
+        def bad():
+            calls["bad"] += 1
+            return {"errors": ["partial"]}
+
+        def good():
+            calls["good"] += 1
+            return {"ok": True}
+
+        with review_data.snapshot():
+            review_data.shared(bad)
+            review_data.shared(good)
+            review_data.discard_failures()
+            review_data.shared(bad)
+            review_data.shared(good)
+
+        self.assertEqual(calls, {"bad": 2, "good": 1})

@@ -197,11 +197,14 @@
   }
 
   let marketRequestedAt = 0;
+  let marketRequestNo = 0;
   async function loadMarket(force) {
     const now = Date.now();
     if (!force && now - marketRequestedAt < 60000) return;
     marketRequestedAt = now;
+    const request = ++marketRequestNo;
     const data = await api("/api/market").catch(() => null);
+    if (request !== marketRequestNo) return;
     const summary = $("#market-summary");
     const breadth = $("#market-breadth");
     const time = $("#market-time");
