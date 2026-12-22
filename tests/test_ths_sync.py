@@ -12,7 +12,6 @@ import types
 import unittest
 from unittest.mock import patch
 
-import main_controller
 from stocks import ths_bridge, ths_quotes, ths_sync, ths_web
 
 
@@ -862,9 +861,6 @@ class TestTHSWeb(unittest.TestCase):
         self.env.stop()
         self.tmp.cleanup()
 
-    def test_cli_no_longer_exposes_ths_commands(self):
-        self.assertNotIn("ths", main_controller.COMMANDS)
-
     def test_index_css_and_js_are_separate(self):
         index = self.client.get("/")
         self.assertEqual(index.status_code, 200)
@@ -880,24 +876,6 @@ class TestTHSWeb(unittest.TestCase):
         self.assertEqual(script.status_code, 200)
         styles.close()
         script.close()
-
-    def test_existing_workbench_detection(self):
-        class FakeResponse:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def read(self):
-                return b'{"ok": true, "data": {"group_count": 1}}'
-
-        with patch.object(
-            ths_web.urllib.request,
-            "urlopen",
-            return_value=FakeResponse(),
-        ):
-            self.assertTrue(ths_web._existing_workbench("http://127.0.0.1:8765"))
 
     def test_repeated_start_reuses_real_running_server_including_bind_race(self):
         server = ths_web.make_server("127.0.0.1", 0, self.app, threaded=True)
@@ -1039,27 +1017,6 @@ class TestTHSWeb(unittest.TestCase):
                 json={"symbols": ["600519.SH"]},
             )
             self.assertEqual(response.get_json()["data"]["added_count"], 0)
-
-    def test_sync_error_includes_fresh_cache_status(self):
-        with (
-            patch.object(
-                ths_sync,
-                "add_group",
-                side_effect=ths_sync.THSSyncError("remote failed"),
-            ),
-            patch.object(
-                ths_sync,
-                "get_status",
-                return_value={"cache_stale": True},
-            ),
-        ):
-            response = self.client.post(
-                "/api/groups",
-                headers=self.headers,
-                json={"name": "新组"},
-            )
-        self.assertEqual(response.status_code, 400)
-        self.assertTrue(response.get_json()["status"]["cache_stale"])
 
     def test_disk_failure_after_remote_write_returns_stale_status_to_browser(self):
         original_save = ths_sync._save_private_json

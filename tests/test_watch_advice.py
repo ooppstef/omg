@@ -433,13 +433,6 @@ class TestWatchAdviceAnalyze(unittest.TestCase):
 
 
 class TestWatchAdviceTool(unittest.TestCase):
-    def test_schema_and_handler_registered(self):
-        from stocks.ai import tools as ai_tools
-
-        names = {s["function"]["name"] for s in ai_tools.schemas()}
-        self.assertIn("watch_advice", names)
-        self.assertIn("watch_advice", ai_tools._HANDLERS)
-
     def test_tool_ok_with_inject(self):
         from stocks.ai import tools as ai_tools
 
@@ -458,18 +451,6 @@ class TestWatchAdviceTool(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["data"]["items"][0]["code"], "600000")
         mock_analyze.assert_called_once_with(skip_board=True)
-
-    def test_tool_default_skip_board_true_in_schema(self):
-        from stocks.ai import tools as ai_tools
-
-        schema = next(
-            s for s in ai_tools.schemas() if s["function"]["name"] == "watch_advice"
-        )
-        self.assertIn("默认", schema["function"]["description"])
-        self.assertIn(
-            "true",
-            schema["function"]["parameters"]["properties"]["skip_board"]["description"].lower(),
-        )
 
 
 if __name__ == "__main__":

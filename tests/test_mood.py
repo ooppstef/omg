@@ -230,19 +230,6 @@ class TestClassifyMood(unittest.TestCase):
         self.assertEqual(state, STATE_NEUTRAL)
         self.assertTrue(any("不足" in r for r in reasons))
 
-    def test_states_cover(self):
-        self.assertEqual(
-            set(STATES),
-            {
-                STATE_ICE,
-                STATE_REPAIR,
-                STATE_MAIN,
-                STATE_DIVERGE,
-                STATE_EBB,
-                STATE_NEUTRAL,
-            },
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

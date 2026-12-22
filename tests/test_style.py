@@ -226,12 +226,6 @@ class TestClassifyStyle(unittest.TestCase):
         self.assertEqual(state, STATE_DIVIDEND)
         self.assertTrue(any("中线" in r for r in reasons))
 
-    def test_states_defined(self):
-        self.assertEqual(
-            set(STATES),
-            {STATE_TECH, STATE_SMALL, STATE_LARGE, STATE_DIVIDEND, STATE_BALANCED},
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

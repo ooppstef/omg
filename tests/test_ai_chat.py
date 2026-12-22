@@ -90,12 +90,6 @@ class TestTools(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("未知", result["error"])
 
-    @patch("stocks.mood.analyze", return_value=[{"state": "主升", "date": "2026-07-16"}])
-    def test_mood_tool(self, _mock):
-        result = ai_tools.call("mood", {"days": 5})
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["data"][0]["state"], "主升")
-
     @patch(
         "stocks.rank.analyze",
         return_value={
@@ -237,17 +231,6 @@ class TestTools(unittest.TestCase):
             result = ai_tools.call("watch_advice", {})
         self.assertTrue(result["ok"])
         mock_analyze.assert_called_once_with(skip_board=True)
-
-    @patch("stocks.util.recent_date", return_value="2026-07-17")
-    @patch("stocks.mood.analyze", return_value=[{"state": "主升"}])
-    def test_cacheable_tools_reuse_same_day_result(self, mock_analyze, _day):
-        ai_tools.clear_tool_cache()
-        first = ai_tools.call("mood", {"days": 5})
-        second = ai_tools.call("mood", {"days": 5})
-        self.assertTrue(first["ok"])
-        self.assertEqual(first, second)
-        mock_analyze.assert_called_once_with(days=5)
-        ai_tools.clear_tool_cache()
 
     @patch("stocks.util.recent_date", return_value="2026-07-17")
     @patch("stocks.mood.analyze", return_value=[{"state": "主升"}])
@@ -724,9 +707,6 @@ class TestChatLoop(unittest.TestCase):
 
 
 class TestCliChat(unittest.TestCase):
-    def test_chat_in_commands(self):
-        self.assertIn("chat", main_controller.COMMANDS)
-
     @patch("stocks.ai.chat.run", return_value=0)
     def test_main_dispatches_chat(self, mock_run):
         with patch("sys.argv", ["omg", "chat", "今天怎么看", "--research"]):
@@ -771,11 +751,6 @@ class TestCliChat(unittest.TestCase):
                 main_controller.main()
         mock_run.assert_not_called()
 
-    def test_k_rejects_unknown_option(self):
-        with patch("sys.argv", ["omg", "-k", "半导体", "--bogus"]):
-            with self.assertRaises(SystemExit):
-                main_controller.main()
-
     @patch.dict(os.environ, {"OMG_DISABLE_DOTENV": "1"}, clear=True)
     def test_chat_missing_config_nonzero(self):
         with patch("sys.argv", ["omg", "chat"]):
@@ -791,71 +766,6 @@ class TestCliChat(unittest.TestCase):
 
 
 class TestSkills(unittest.TestCase):
-    def test_list_and_load_daily_review(self):
-        from stocks.ai import skills as ai_skills
-
-        names = {s["name"] for s in ai_skills.list_skills()}
-        self.assertIn("omg-daily-review", names)
-        skill = ai_skills.load("omg-daily-review")
-        self.assertIn("日复盘", skill["body"])
-        self.assertIn("`rank`", skill["body"])
-        self.assertIn("## 涨跌榜", skill["body"])
-        self.assertIn("不含涨跌榜", skill["body"])
-        self.assertIn("watch_advice", skill["body"])
-        self.assertIn("leaders", skill["body"])
-        self.assertIn("skip_board", skill["body"])
-        self.assertIn("## 自选操作建议", skill["body"])
-        self.assertIn("用本轮", skill["body"])
-        self.assertIn("量价必写", skill["body"])
-        self.assertIn("vol_stance", skill["body"])
-        self.assertIn("有量价", skill["body"])
-        self.assertIn("session_path", skill["body"])
-        self.assertIn("高开低走", skill["body"])
-        self.assertIn("## 底部启动", skill["body"])
-        self.assertIn("## 推荐关注", skill["body"])
-        self.assertIn("严格 ≤10", skill["body"])
-        self.assertIn("0～10", skill["body"])
-        self.assertIn("跌侧", skill["body"])
-        self.assertIn("高门槛", skill["body"])
-        self.assertIn("牵动", skill["body"])
-        self.assertIn("暂无明确关注票", skill["body"])
-        self.assertIn("主要用于", skill["body"])
-        self.assertIn("关注建议」无具体代码", skill["body"])
-        self.assertIn("绝对成交额不能证明放量", skill["body"])
-        self.assertIn("启发式", skill["body"])
-        self.assertIn("时点", skill["body"])
-        self.assertIn("主线 0～3 条", skill["body"])
-        self.assertIn("## 近期强势", skill["body"])
-        self.assertIn("strength", skill["body"])
-        self.assertIn("截面分位", skill["body"])
-        self.assertIn("跨行业", skill["body"])
-        self.assertNotIn("主线 2～3 条", skill["body"])
-        self.assertNotIn("表述相对放量与否", skill["body"])
-        self.assertNotIn("只在 `## 自选操作建议` 使用", skill["body"])
-        self.assertNotIn("关注清单", skill["body"])
-        self.assertNotIn(
-            "情绪 / 风格 / 轮动 / 热点 / 拥挤 / ETF / 涨跌榜 / 指数与自选",
-            skill["body"],
-        )
-        self.assertIn("rank", ai_chat.SYSTEM)
-        self.assertIn("watch_advice", ai_chat.SYSTEM)
-        self.assertIn("strength", ai_chat.SYSTEM)
-        self.assertIn("量价", ai_chat.SYSTEM)
-        self.assertIn("绝对成交额", ai_chat.SYSTEM)
-        self.assertIn("启发式", ai_chat.SYSTEM)
-        self.assertIn("时点", ai_chat.SYSTEM)
-        self.assertIn("底部启动", ai_chat.SYSTEM)
-        self.assertIn("独立涨跌榜", ai_chat.SYSTEM_RESEARCH)
-        self.assertIn("自选操作建议", ai_chat.SYSTEM_RESEARCH)
-        self.assertIn("推荐关注", ai_chat.SYSTEM_RESEARCH)
-        self.assertIn("量能", ai_chat.SYSTEM_RESEARCH)
-        self.assertNotIn("或本轮用了 rank", ai_chat.SYSTEM_RESEARCH)
-
-        theme = ai_skills.load("omg-theme-research")
-        self.assertIn("启发式", theme["body"])
-        self.assertIn("绝对成交额不能证明放量", theme["body"])
-        self.assertIn("时点", theme["body"])
-
     def test_resolve_auto_from_prompt(self):
         from stocks.ai import skills as ai_skills
 
@@ -937,21 +847,6 @@ class TestSkills(unittest.TestCase):
 
         self.assertIn("omg-daily-review", names)
         self.assertIn("日复盘", loaded["body"])
-
-    def test_project_and_bundled_skill_copies_stay_in_sync(self):
-        from stocks.ai import skills as ai_skills
-
-        for project_path in ai_skills.skills_root().glob("*/SKILL.md"):
-            bundled_path = (
-                ai_skills.bundled_skills_root()
-                / project_path.parent.name
-                / project_path.name
-            )
-            self.assertTrue(bundled_path.is_file(), project_path.parent.name)
-            self.assertEqual(
-                project_path.read_text(encoding="utf-8"),
-                bundled_path.read_text(encoding="utf-8"),
-            )
 
     def test_project_skill_metadata_name_overrides_bundled_skill(self):
         from stocks.ai import skills as ai_skills

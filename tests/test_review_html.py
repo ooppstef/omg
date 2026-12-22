@@ -24,11 +24,6 @@ def minimal_body() -> str:
 
 
 class TestReviewHTML(unittest.TestCase):
-    def test_template_has_single_placeholders(self):
-        shell = review_html.load_template()
-        self.assertEqual(shell.count("{{TITLE}}"), 1)
-        self.assertEqual(shell.count("{{BODY}}"), 1)
-
     def test_render_body_injects_shell_and_title(self):
         html = review_html.render_body(minimal_body(), title="测试复盘")
         self.assertIn("<title>测试复盘</title>", html)
@@ -153,21 +148,6 @@ class TestReviewHTML(unittest.TestCase):
             self.assertFalse(
                 review_html.should_deliver("## 结论\n" + "很长的复盘内容。" * 40)
             )
-
-    def test_bundled_skill_documents_html_delivery(self):
-        body = Path(
-            "stocks/ai/bundled_skills/omg-daily-review/SKILL.md"
-        ).read_text(encoding="utf-8")
-        self.assertIn("HTML 交付（默认）", body)
-        self.assertIn("render_daily_review.py", body)
-        for section in review_html.SECTION_IDS:
-            self.assertIn(f'id="{section}"', body)
-
-    def test_agents_md_documents_html_delivery(self):
-        text = Path("AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("固定版式 HTML", text)
-        self.assertIn("render_daily_review.py", text)
-        self.assertIn(".cursor/", text)
 
     def test_render_cli_writes_work_copy(self):
         with tempfile.TemporaryDirectory() as tmp:

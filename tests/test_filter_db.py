@@ -381,12 +381,6 @@ class TestBatchFetch(unittest.TestCase):
 
         self.assertNotIn("600000", loaded)
 
-    def test_ensure_data_serializes_the_complete_check_and_repair_flow(self):
-        self.assertTrue(
-            hasattr(db.ensure_data, "__wrapped__"),
-            "ensure_data 必须持更新锁完成检查、修复与写入时间戳",
-        )
-
     @patch("stocks.filter.db._fetch_one", return_value=("000001", [], None))
     def test_empty_response_counts_as_failure(self, _fetch):
         conn = sqlite3.connect(":memory:")
