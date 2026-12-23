@@ -2,23 +2,21 @@
 
 ## 日复盘：默认交付固定版式 HTML
 
-当用户说「今日复盘 / 帮我复盘 / 复盘一下 / 今天怎么看 / 做个日复盘 / 做个复盘」时：
+由当前 Agent 使用项目的 Python 环境获取行情、撰写并归档报告。无需启动 `omg chat` 或配置 `OMG_LLM_*`。
 
-1. 按 `stocks/ai/bundled_skills/omg-daily-review/SKILL.md` 取证。在项目根目录执行一次 `python -m stocks.ai.daily_review` 批量获取 10 项行情。已有本轮结果时直接复用，再按主线和候选补 `leaders`、`wencai` 和最新 `web_search`。
-2. 最终交付物是 **HTML 文件**，不是聊天里的 Markdown 全文；Markdown 只作为内容草稿。
-3. 用固定外壳渲染：
+当用户说「今日复盘 / 帮我复盘 / 复盘一下 / 今天怎么看 / 做个日复盘 / 做个复盘」时，先阅读 [日复盘规则](stocks/ai/bundled_skills/omg-daily-review/SKILL.md)，再从项目根目录执行以下步骤。
+
+1. 已有本轮行情时直接复用。否则先创建 `output/` 目录（如尚不存在），再执行一次 `python -m stocks.ai.daily_review > output/review_data.json` 批量获取 10 项行情。
+2. 按主线和候选补查龙头、问财和最新消息。在 Python 中用 `from stocks.ai import tools` 导入项目工具，再用 `tools.call(name, args)` 调用。`leaders`、`wencai`、`web_search` 的参数字典分别用 `theme`、`question`、`query` 指定查询内容。
+3. 按日复盘规则中的 HTML 骨架将正文片段写入 `output/review_body.html`，保留全部 8 个章节的 `id`。样式参考 `stocks/templates/daily_review.html`，不要重复写入模板外壳。
+4. 用 HTML 片段模式渲染，传入本轮行情 JSON，供渲染器确定数据日并校验报告。
 
    ```sh
    python scripts/render_daily_review.py output/review_body.html \
-     --title "A 股日复盘 · 数据日 YYYY-MM-DD" \
-     --date YYYY-MM-DD --archive
+     --mode body --evidence output/review_data.json --archive
    ```
 
-4. `review_body.html` 是 HTML 片段，必须自带 `masthead` / `toc` / `main` / `footer`，并包含 8 个 section id：
-   `conclusion` / `market` / `themes` / `rank` / `strength` / `watch` / `bottom` / `board`。
-   样式与 class 参考 `stocks/templates/daily_review.html`；不要重复写 `<html>` / `<body>` / `<script>`，也不要写 `skip` / `progress` / `to-top`（外壳已提供）。
-5. 归档约定：桌面 `<运行日 YYYY_MM_DD>_复盘/<数据日 YYYY_MM_DD>_复盘.html`；渲染器会处理。
-6. 回复用户时给归档路径 + 1～3 句结论摘要，不要贴 Markdown 全文。
-7. 若环境不能写文件：输出完整 HTML body 片段，并明确写「未归档」，不要退化成 Markdown 全文。
+5. 渲染器将 **HTML 文件** 归档到桌面 `<运行日 YYYY_MM_DD>_复盘/<数据日 YYYY_MM_DD>_复盘.html`。成功后只回复脚本返回的路径和 1～3 句结论摘要。
+6. 若环境不能写文件，输出完整 HTML 正文片段并明确写「未归档」，不要贴 Markdown 全文。
 
 `.cursor/` 不是本项目日复盘流程的依赖；不要只把规则写在那里。
