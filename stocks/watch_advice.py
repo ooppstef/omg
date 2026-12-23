@@ -11,7 +11,7 @@ import pandas as pd
 
 from stocks.quote import clean_numeric, parse_date_series
 from stocks.universe import A_SHARE_CODE_PREFIXES, market_prefix as _sina_market_prefix
-from stocks.review_data import shared
+from stocks.review_data import mark_stale, shared
 from stocks.util import finite_float, recent_date
 
 MAX_WATCH = 30
@@ -221,6 +221,13 @@ def _fetch_kline_local(code: str, *, start: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def mark_stale_tech(code: str) -> None:
+    """补查时原始日线和据此算出的指标需要一起重取。"""
+    start = recent_date(_KLINE_LOOKBACK_DAYS)
+    mark_stale(_fetch_kline_akshare, code, start=start)
+    mark_stale(_fetch_tech_for_code, code, start=start)
+
+
 def _fetch_tech_for_code(code: str, *, start: str) -> tuple[Optional[dict], Optional[str]]:
     """新浪日线不足时，沪深 A 股可依次使用本地库和 adata。"""
     try:
@@ -237,6 +244,7 @@ def _fetch_tech_for_code(code: str, *, start: str) -> tuple[Optional[dict], Opti
         issue = type(exc).__name__
 
     if frame is None or len(frame) < _MIN_BARS:
+        mark_stale(_fetch_kline_akshare, code, start=start)
         # 本地库和 adata 都走 filter 的沪深 A 股清洗，无法补齐北交所。
         if not code.startswith(A_SHARE_CODE_PREFIXES):
             return None, f"kline:{market}:akshare:{issue}，备用日线源不支持该市场"
@@ -636,6 +644,7 @@ def analyze(
         concepts = list((concepts_by_code or {}).get(code) or [])
         tech = tech_map.get(code)
         if tech and quote_day and tech.get("as_of") and quote_day != tech["as_of"]:
+            mark_stale_tech(code)
             item_errors.append(f"tech:日线 {tech['as_of']} 与行情日 {quote_day} 不一致")
         if tech is None and code not in tech_errors:
             item_errors.append("tech:missing")

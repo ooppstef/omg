@@ -101,6 +101,28 @@ class TestReviewEvidence(unittest.TestCase):
                 card.replace(field, "9.90"), self.day, evidence
             ))
 
+    def test_explicit_name_uses_the_quote_even_without_a_local_catalog(self):
+        evidence = {"leaders": {"data": {"leaders": [{
+            "market": "SZ", "code": "300473", "name": "德尔股份", "trade_date": "2026-12-22",
+        }]}}}
+        for source in (
+            "<p>精锻科技 300473：最高 +7.48%；丰立智能 301368：最高 +20.01%。</p>",
+            '<article class="stock-card"><h3>精锻科技<span class="code">300473</span></h3></article>',
+            '<article class="watch-card"><h3>精锻科技</h3><span class="code">300473</span></article>',
+        ):
+            result = review_checks.checked_html(source, self.day, evidence)
+            self.assertIn("数据缺口（300473 简称与代码不符）", result)
+            correct = source.replace("精锻科技", "德尔股份")
+            self.assertEqual(review_checks.checked_html(correct, self.day, evidence), correct)
+        for prose in ("<p>对比 300473 和其他成分的表现。</p>", "<p>10日龙头德尔股份 300473：最高 +7.48%。</p>"):
+            self.assertEqual(review_checks.checked_html(prose, self.day, evidence), prose)
+
+    def test_explicitly_missing_benchmark_cannot_support_a_numeric_deviation(self):
+        self.stock["excess3"] = None
+        text = "<p>三未信安 688489，3 日偏离 +20.5pp。</p>"
+        self.assertIn("数据缺口（688489", review_checks.checked_html(text, self.day, self.evidence))
+        self.assertEqual(review_checks.checked_html(text, self.day, {}), text)
+
     def test_prior_day_cannot_override_current_and_same_day_mismatch_is_reported(self):
         row = {"market": "SH", "code": "688489", "name": "德尔股份", "trade_date": "2026-12-21"}
         self.evidence["leaders"] = {"data": {"leaders": [row]}}

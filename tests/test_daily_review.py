@@ -13,6 +13,7 @@ import requests
 from stocks import ana, leaders, market, mood, review_data, rot, strength, ths_sync, watch_advice, watch_list
 from stocks.ai import chat, daily_review, tools
 from stocks.stock_models import StockCurrentPrice
+from tests.test_watch_advice import _fake_ohlcv
 
 
 class TestDailyReview(unittest.TestCase):
@@ -100,22 +101,24 @@ class TestDailyReview(unittest.TestCase):
         self.assertEqual(analyze.call_args.kwargs["watch_rows"][1].market, "BJ")
 
     def test_partial_watch_quotes_only_retry_missing_symbol(self):
-        symbols = ["600519.SH", "920978.BJ"]
+        symbols = ["600519.SH", "920978.BJ", "510300.SHETF"]
         with (
             review_data.snapshot(),
             patch.object(daily_review, "MARKET_TOOLS", ("list",)),
             patch.object(ths_sync, "fetch_self_stocks", return_value=symbols) as cloud,
             patch.object(market, "get_index_current_price", return_value={"price": 1}),
             patch("stocks.ths_quotes.quotes", side_effect=[
-                {"600519.SH": {"price": 1500}}, {"920978.BJ": {"price": 14}}
+                {"600519.SH": {"price": 1500}, "510300.SHETF": {"price": None}},
+                {"920978.BJ": {"price": 14}, "510300.SHETF": {"price": 4.1}},
             ]) as fetch,
         ):
             first = daily_review.collect()["list"]
-            self.assertEqual(first["data"]["errors"], ["920978.BJ 行情缺失"])
+            self.assertEqual(first["data"]["errors"], ["920978.BJ 行情缺失", "510300.SHETF 行情缺失"])
             second = tools.call("list")
         cloud.assert_called_once()
-        self.assertEqual([c.args[0] for c in fetch.call_args_list], [symbols, ["920978.BJ"]])
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], [symbols, symbols[1:]])
         self.assertEqual([r["price"] for r in second["data"]["watchlist"]], [1500, 14])
+        self.assertEqual(second["data"]["other_instruments"]["510300.SHETF"]["price"], 4.1)
         self.assertTrue(tools.complete(second))
 
     def test_empty_cloud_and_fetch_failure_never_load_the_file(self):
@@ -210,6 +213,47 @@ class TestDailyReview(unittest.TestCase):
             self.assertFalse(tools.complete(first))
             self.assertTrue(tools.complete(tools.call("watch_advice")))
         self.assertCountEqual(calls, ["600000", "600000", "000001"])
+
+    def test_retry_refreshes_only_the_misaligned_daily_bars_and_indicators(self):
+        frame = _fake_ohlcv()
+        frame["trade_date"] = pd.bdate_range(end="2026-12-22", periods=len(frame)).strftime("%Y-%m-%d")
+        rows = [{"code": code, "price": 10, "as_of": "2026-12-22"} for code in ("600000", "000001")]
+        calls = []
+
+        def fetch(code, *, start):
+            calls.append(code)
+            if code == "600000" and calls.count(code) == 1:
+                return frame.iloc[:-1]
+            return frame
+
+        def analyze():
+            return watch_advice.analyze(
+                watch_rows=rows, index_rows=[], skip_board=True, industry_by_code={}, concepts_by_code={},
+            )
+
+        with review_data.snapshot(), patch.object(watch_advice, "_fetch_kline_akshare", side_effect=fetch):
+            first = analyze()
+            self.assertTrue(first["items"][0]["errors"])
+            review_data.discard_failures()
+            retry = analyze()
+            self.assertEqual(retry["items"][0]["errors"], [])
+            self.assertEqual(retry["items"][0]["tech"]["as_of"], "2026-12-22")
+        self.assertCountEqual(calls, ["600000", "600000", "000001"])
+
+    def test_short_daily_bars_do_not_block_recovery_after_fallback_fails(self):
+        frame = _fake_ohlcv()
+        with (
+            review_data.snapshot(),
+            patch.object(watch_advice, "_fetch_kline_akshare", side_effect=[frame.tail(15), frame]),
+            patch.object(watch_advice, "_fetch_kline_local", return_value=pd.DataFrame()),
+            patch("stocks.filter.db.fetch_quotes", return_value=(pd.DataFrame(), TimeoutError())),
+        ):
+            fetch = watch_advice._fetch_tech_for_code
+            self.assertIsNone(review_data.shared(fetch, "600000", start="2025-01-01")[0])
+            review_data.discard_failures()
+            snapshot, error = review_data.shared(fetch, "600000", start="2025-01-01")
+        self.assertIsNone(error)
+        self.assertEqual(snapshot["source"], "akshare")
 
     def test_mood_fallback_keeps_n_days_and_can_retry_the_target(self):
         ok = {"zt": [{"连板数": 1}], "dt": [], "zb": [], "prev": [], "errors": []}

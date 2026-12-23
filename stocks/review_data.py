@@ -7,6 +7,7 @@ from contextlib import contextmanager
 
 _batch = None
 _counts = Counter()
+_stale = set()
 
 
 @contextmanager
@@ -21,6 +22,7 @@ def snapshot():
         yield _counts
     finally:
         _batch = None
+        _stale.clear()
 
 
 def active():
@@ -43,14 +45,25 @@ def has_errors(data):
     )
 
 
+def _key(fetch, args, kwargs):
+    return fetch, args, tuple(sorted(kwargs.items()))
+
+
+def mark_stale(fetch, *args, **kwargs):
+    """保留首批共享，等各工具取数结束后一起清理错日快照。"""
+    if active():
+        _stale.add(_key(fetch, args, kwargs))
+
+
 def discard_failures():
     """首批取数结束后清理失败或降级项，供模型按需补查。"""
     for key, task in list(_batch.items()):
         value = None if task.exception() else task.result()
         # 自选和强势榜共享的技术快照以 (None, 错误) 表示拉取失败。
         failed_tech = isinstance(value, tuple) and len(value) == 2 and value[0] is None
-        if value is None or getattr(value, "empty", False) or failed_tech or has_errors(value):
+        if key in _stale or value is None or getattr(value, "empty", False) or failed_tech or has_errors(value):
             del _batch[key]
+    _stale.clear()
 
 
 def shared(fetch, *args, **kwargs):
@@ -58,7 +71,7 @@ def shared(fetch, *args, **kwargs):
     batch = _batch
     if batch is None:
         return fetch(*args, **kwargs)
-    key = (fetch, args, tuple(sorted(kwargs.items())))
+    key = _key(fetch, args, kwargs)
     pending = Future()
     result = batch.setdefault(key, pending)
     if result is pending:

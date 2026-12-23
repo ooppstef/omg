@@ -70,6 +70,27 @@ class TestLeaderHelpers(unittest.TestCase):
         self.assertAlmostEqual(item["close_gain"], -2.0)
         self.assertAlmostEqual(item["fade_pp"], 22.0)
 
+    def test_fade_uses_exact_price_difference_before_display_rounding(self):
+        # 000989，2025-07-10。相对前收 11 元，回落 0.44 元恰好是 4pp。
+        item = build_item("000989", "", 30.4, _frame(11, 12.10, 10.41, 11.66, 11))
+        self.assertEqual(item["fade_pp"], 4.0)
+        self.assertTrue(item["fade"])
+        below = build_item("000989", "", 30.4, _frame(11, 12.10, 10.41, 11.66, 11.01))
+        self.assertEqual(below["fade_pp"], 4.0)
+        self.assertFalse(below["fade"])
+
+    def test_limit_approximation_includes_exact_threshold(self):
+        # 300703，2025-05-28。19.4% 恰好达到 20% × 0.97。
+        item = build_item("300703", "", 40.1, _frame(20.02, 23.88, 18.75, 22.2, 20))
+        self.assertTrue(item["hit_limit"])
+        self.assertTrue(item["opened_limit"])
+
+    def test_flat_limit_bar_has_no_close_location(self):
+        item = build_item("000573", "", 40, _frame(6.14, 6.14, 6.14, 6.14, 5.58))
+        self.assertIsNone(item["close_loc"])
+        self.assertTrue(item["hit_limit"])
+        self.assertFalse(item["opened_limit"])
+
     def test_build_item_ignores_stale_bar(self):
         item = build_item(
             "301313", "凡拓数创", 84.3, _frame(101, 110, 97, 98, date="2026-10-27"),

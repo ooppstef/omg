@@ -309,6 +309,27 @@ class TestFetchDegradation(unittest.TestCase):
 
 
 class TestFetchStyleInfo(unittest.TestCase):
+    def test_missing_hs300_start_does_not_shift_other_windows(self):
+        dates = pd.bdate_range(end=_DAY, periods=65)
+        prices = pd.Series(range(100, 165), index=dates)
+        closes = {
+            "hs300": prices.drop(dates[-4]), "zz1000": prices,
+            "kc50": prices, "dividend": pd.Series(dtype=float),
+        }
+        with mock.patch("stocks.style.fetch_style_closes", return_value=closes):
+            result = strength.analyze(
+                board_rows={"concept": [_board("BK1", "题材")], "industry": []},
+                members_by_board={}, zt_rows=[], bottom_rows=[],
+                market_top_rows=[_stock("600001", "样本", f127=3.0, f109=5.0)],
+                tech_by_code={"600001": _tech()},
+            )
+        benchmark = result["market"]["benchmark"]
+        self.assertIsNone(benchmark["ret3_hs300"])
+        self.assertIsNone(result["stocks"][0]["excess3"])
+        self.assertTrue(any("3日" in line and "基准缺口" in line for line in result["notes"]))
+        for n in (5, 10, 60):
+            self.assertAlmostEqual(benchmark[f"ret{n}_hs300"], 100 * n / (164 - n), places=2)
+
     def test_benchmark_reuses_raw_hs300_window_aligned_to_quote_date(self):
         common_index = pd.bdate_range(end="2026-10-15", periods=80)
         common = pd.Series([100.0 + i for i in range(80)], index=common_index)

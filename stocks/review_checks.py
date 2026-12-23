@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import re
 from datetime import date
+from unicodedata import normalize
 
 from stocks import db
 
@@ -21,6 +22,8 @@ _BLOCK = re.compile(
     r"(?P<body>.*?)</(?P=tag)>", re.S | re.I,
 )
 _PARAGRAPH = re.compile(r"<p\b[^>]*>(?P<body>.*?)</p>", re.S | re.I)
+_CARD_NAME = re.compile(r"<h3\b[^>]*>([^<]+?)(?:</h3>)?\s*<span\b[^>]*>\s*\d{6}\b", re.I)
+_LEADER_NAME = re.compile(r"(?:^|\u3000)\s*(\S+)\s+\d{6}\s*[：:]\s*最高")
 _NUMBER = r"\s*[：:]?\s*([+−-]?\d+(?:\.\d+)?)\s*"
 _DEV3 = re.compile(r"(?:3|三)\s*日(?:偏离|超额)" + _NUMBER + r"pp", re.I)
 _FIELDS = (
@@ -76,7 +79,9 @@ def _stock_facts(evidence, day):
         if not row_day or row_day[:10] != day:
             continue
         fact = facts.setdefault(code, {})
-        for key in ("name", "market", "price", "excess3", "space", "action", "max_gain", "fade_pp"):
+        if "excess3" in row:
+            fact["excess3"] = row["excess3"]
+        for key in ("name", "market", "price", "space", "action", "max_gain", "fade_pp"):
             value = row.get(key)
             if value is None or (key == "name" and value in ("", code)):
                 continue
@@ -128,12 +133,21 @@ def find_identity_conflicts(text: str, catalog=None) -> list[dict]:
     return conflicts
 
 
-def _fact_gap(code, text, fact):
+def _fact_gap(code, text, fact, fragment):
     if fact.get("conflict"):
         return "同日工具的证券身份不一致"
+    # 固定卡片和龙头明细有独立的简称栏，不依赖本地表能否反查到写错的名字。
+    name = _CARD_NAME.search(fragment) or _LEADER_NAME.search(text)
+    if name and fact.get("name"):
+        expected = normalize("NFKC", fact["name"].strip())
+        mentioned = normalize("NFKC", html.unescape(name[1]).strip())
+        if not mentioned.endswith(expected):
+            return "简称与代码不符"
     market = re.search(rf"{code}\.(SH|SZ|BJ)\b", text, re.I)
     if market and fact.get("market") and market[1].upper() != fact["market"]:
         return "证券市场与代码不符"
+    if "excess3" in fact and fact["excess3"] is None and _DEV3.search(text):
+        return "3日偏离缺少同日基准或涨幅"
     for key, label, pattern in _FIELDS:
         value = fact.get(key)
         if value is None:
@@ -176,7 +190,7 @@ def checked_html(rendered: str, target: date, evidence: dict) -> str:
             symbols.add(card_code)
         if len(symbols) == 1 and declared_day(text) in (None, day):
             code = symbols.pop()
-            reason = _fact_gap(code, text, facts.get(code, {}))
+            reason = _fact_gap(code, text, facts.get(code, {}), fragment)
             if reason:
                 return f"数据缺口（{code} {reason}）"
         return fragment

@@ -10,7 +10,7 @@ import adata
 import pandas as pd
 
 from stocks.review_data import shared
-from stocks.util import env_int, recent_date
+from stocks.util import env_int, finite_float, recent_date
 
 STATE_TECH = "科技虹吸"
 STATE_SMALL = "小盘占优"
@@ -45,16 +45,12 @@ def _pct(v: Optional[float]) -> str:
 
 
 def period_return(series: pd.Series, n: int) -> Optional[float]:
-    s = (
-        pd.to_numeric(series, errors="coerce")
-        .replace([float("inf"), float("-inf")], pd.NA)
-        .dropna()
-    )
-    s = s[s > 0]
-    if len(s) < n + 1:
+    """按已对齐的交易日取起止价，端点缺失时不向前借用其他日期。"""
+    if len(series) < n + 1:
         return None
-    a, b = float(s.iloc[-(n + 1)]), float(s.iloc[-1])
-    if a == 0:
+    a = finite_float(series.iloc[-(n + 1)])
+    b = finite_float(series.iloc[-1])
+    if a is None or b is None or a <= 0 or b <= 0:
         return None
     return b / a - 1.0
 

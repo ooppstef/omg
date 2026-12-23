@@ -69,6 +69,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from stocks import watch_advice
 from stocks.universe import A_SHARE_CODE_PREFIXES, GROWTH_BOARD_CODE_PREFIXES, market_prefix
 from stocks.quote import is_valid_trade_row
 from stocks.review_data import shared
@@ -2009,12 +2010,12 @@ def fetch_style_info(quote_date: Optional[str] = None) -> dict:
 
     benchmark: dict[str, Any] = {}
     benchmark_as_of = None
-    # fetch_index_close 已按交易日去重、排序并清洗价格。
-    hs300 = closes["hs300"]
-    if quote_date and not hs300.empty:
-        window = hs300.loc[:quote_date]
-        if not window.empty:
-            benchmark_as_of = window.index[-1].strftime("%Y-%m-%d")
+    # 用四指数已观测交易日的并集定位起点。沪深300 缺一日不能挪动所有周期。
+    if quote_date and not closes["hs300"].empty:
+        window = pd.DataFrame(closes).sort_index().loc[:pd.Timestamp(quote_date), "hs300"]
+        last = window.last_valid_index()
+        if last is not None:
+            benchmark_as_of = last.strftime("%Y-%m-%d")
         if benchmark_as_of == quote_date:
             for horizon in _BENCHMARK_HORIZONS:
                 value = style_mod.period_return(window, horizon)
@@ -2106,13 +2107,12 @@ def _fetch_tech_map(codes: list, tech_map: dict, errors: list) -> None:
     missing = [code for code in dict.fromkeys(codes) if code not in tech_map]
     if not missing:
         return
-    from stocks import watch_advice as watch_advice_mod
     from stocks.util import recent_date
 
-    start = recent_date(watch_advice_mod._KLINE_LOOKBACK_DAYS)
+    start = recent_date(watch_advice._KLINE_LOOKBACK_DAYS)
     with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
         futures = {
-            pool.submit(shared, watch_advice_mod._fetch_tech_for_code, code, start=start): code
+            pool.submit(shared, watch_advice._fetch_tech_for_code, code, start=start): code
             for code in missing
         }
         for fut in as_completed(futures):
@@ -2306,11 +2306,11 @@ def analyze(
             f"基准日期缺口：个股报价日 {quote_date or '未知'}，沪深300基准日{bench_day}，"
             "相对超额留空，风格与其他指标保留。"
         )
-    elif style_info.get("ok") and not style_info.get("benchmark"):
-        notes.append(
-            "沪深300基准缺口：未能按个股报价日取得同日期基准，相对超额留空；"
-            "绝对涨幅、量能与可用形态保留。"
-        )
+    else:
+        benchmark = style_info.get("benchmark") or {}
+        missing = [f"{n}日" for n in _BENCHMARK_HORIZONS if benchmark.get(f"ret{n}_hs300") is None]
+        if missing:
+            notes.append(f"沪深300基准缺口：{'、'.join(missing)}缺少起止价，对应超额留空。")
 
     # —— 4) 板块强度与市场结构 ——
     concept_scores = score_boards(concept_records)
@@ -2467,6 +2467,7 @@ def analyze(
             errors.append(f"quote:{code}:报价日 {day or '未知'} 与 {quote_date} 不一致，超额留空")
         tech = tech_map.get(code)
         if tech and tech.get("as_of") and tech["as_of"] != day:
+            watch_advice.mark_stale_tech(code)
             errors.append(f"tech:{code}:日线 {tech['as_of']} 与报价日 {day or '未知'} 不一致")
             del tech_map[code]
     covered = {row["code"] for row in bottom_screened if _tech_available(tech_map.get(row["code"]))}

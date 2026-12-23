@@ -318,10 +318,10 @@ def _review_watchlist() -> dict:
     for symbol in symbols:
         market = symbol.rpartition(".")[2]
         row = quotes.get(symbol, {})
+        if row.get("price") is None:
+            errors.append(f"{symbol} 行情缺失")
+            quotes.pop(symbol, None)
         if market in ths_quotes.STOCK_PREFIXES:
-            if row.get("price") is None:
-                errors.append(f"{symbol} 行情缺失")
-                quotes.pop(symbol, None)
             stocks.append(ths_quotes.stock_price(symbol, row))
         else:
             others[symbol] = row or None

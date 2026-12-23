@@ -22,12 +22,14 @@ from __future__ import annotations
 import datetime
 import re
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from stocks import review_data
+from stocks.quote import close_location
 from stocks.universe import market_prefix
 from stocks.util import finite_float, recent_date
 
@@ -88,25 +90,23 @@ def build_item(
         return {}
     last = frame.iloc[-1]
     prev = frame.iloc[-2]
+    # 先按报价精度求价差，避免两个涨幅相减让恰好 4pp 的回落漏判。
     try:
-        prev_close = float(prev["close"])
-        open_ = float(last["open"])
-        high = float(last["high"])
-        low = float(last["low"])
-        close = float(last["close"])
-    except (KeyError, TypeError, ValueError):
-        return {}
-    if prev_close <= 0 or high <= 0 or close <= 0:
+        prev_close = Decimal(str(prev["close"]))
+        open_, high, low, close = (Decimal(str(last[key])) for key in ("open", "high", "low", "close"))
+        if prev_close <= 0 or high <= 0 or close <= 0:
+            return {}
+    except (KeyError, InvalidOperation):
         return {}
     trade_date = str(last.get("trade_date") or "")
     if expected_date and trade_date != expected_date:
         return {}
 
-    open_gain = (open_ / prev_close - 1.0) * 100.0
-    max_gain = (high / prev_close - 1.0) * 100.0
-    close_gain = (close / prev_close - 1.0) * 100.0
-    fade_pp = max_gain - close_gain
-    close_loc = (close - low) / (high - low) if high > low else 0.5
+    open_gain = float((open_ - prev_close) * 100 / prev_close)
+    max_gain = float((high - prev_close) * 100 / prev_close)
+    close_gain = float((close - prev_close) * 100 / prev_close)
+    fade_pp = float((high - close) * 100 / prev_close)
+    close_loc = close_location(high, low, close)
 
     limit_pct = _limit_pct(code)
     hit_limit = max_gain >= limit_pct * 0.97
@@ -139,7 +139,7 @@ def build_item(
         "max_gain": round(max_gain, 2),
         "close_gain": round(close_gain, 2),
         "fade_pp": round(fade_pp, 2),
-        "close_loc": round(close_loc, 3),
+        "close_loc": round(close_loc, 3) if close_loc is not None else None,
         "limit_pct": limit_pct,
         "hit_limit": hit_limit,
         "opened_limit": opened_limit,
