@@ -4,30 +4,22 @@ import sys
 
 
 COMMAND_META = {
+    "web": (None, "同花顺自选工作台"),
+    "chat": (None, "AI 复盘与对话"),
     "init": ("init_data", "初始化本地数据"),
-    "list": ("my_list", "自选列表"),
     "hot": ("hot", "热点强度"),
-    "notice": ("notice", "查看列表行情"),
     "rot": ("rot", "板块轮动"),
     "filter": ("filter_menu", "筛选菜单"),
-    "copy": (None, "同步自选"),
-    "web": (None, "打开本机自选工作台"),
     "crowd": ("crowd", "交易拥挤度"),
     "etf": ("etf", "主题ETF点评"),
     "mood": ("mood", "市场情绪"),
     "style": ("style", "风格结构"),
     "theme": ("theme", "题材库（东财主题投资）"),
-    "chat": (None, "AI多轮对话"),
 }
 COMMANDS = tuple(COMMAND_META)
 
 
 def run_command(command):
-    if command == "copy":
-        import stocks.copy_watchlist as copy_watchlist
-
-        return copy_watchlist.copy_watchlist()
-
     if command == "web":
         try:
             from stocks.ths_web import main as web_main
@@ -153,13 +145,19 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "wencai":
         return _run_wencai(sys.argv[2:])
 
-    parser = argparse.ArgumentParser(description="基本命令")
+    parser = argparse.ArgumentParser(
+        prog="omg",
+        description="同花顺自选与 A 股日复盘",
+        formatter_class=argparse.RawTextHelpFormatter,
+        epilog="对话和问财的参数见 omg chat --help 和 omg wencai --help。",
+    )
     parser.add_argument(
         "command",
         nargs="?",
         choices=COMMANDS,
-        help="执行的命令: "
-        + ", ".join(f"{command}({meta[1]})" for command, meta in COMMAND_META.items()),
+        metavar="命令",
+        help="\n".join(f"{command:<10}{meta[1]}" for command, meta in COMMAND_META.items())
+        + "\nwencai    同花顺问财查询",
     )
     parser.add_argument(
         "-k",
@@ -171,9 +169,7 @@ def main():
     args = parser.parse_args()
 
     if not args.k and not args.command:
-        print(
-            f"用法: omg [{'|'.join(COMMANDS)}] 或 omg -k 概念名称 或 omg wencai \"查询\""
-        )
+        print('同花顺自选  omg web\n收盘后复盘  omg chat "今日复盘"\n全部命令    omg --help')
         return 2
 
     if args.command == "chat":

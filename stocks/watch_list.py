@@ -11,29 +11,21 @@ class ListType(Enum):
 
 
 def get_stock_list(list_type: ListType):
-    data = list_parser.get_section_by_name(list_type.value)
-    return _process_notice_list(data)
-
-
-def _process_notice_list(list_data):
+    list_data = list_parser.get_section_by_name(list_type.value)
     stocks = []
     pattern_alpha = re.compile(r"^[A-Za-z]+$")
     pattern_numeric = re.compile(r"^(\d+)(?:\.(?:SH|SZ|BJ))?$", re.I)
 
     for item in list_data:
         if pattern_alpha.match(item):
-            stock = db.search_base_by_short_prefix(item)
+            stocks.extend(db.search_base_by_short_prefix(item))
         elif match := pattern_numeric.match(item):
             code = match[1]
-            result = db.search_base_by_code(code)
-            if result is not None:
-                stock = [result]
-            else:
-                stock = [db.StockBase.init_with_code(code)]
+            stock = db.search_base_by_code(code)
+            stocks.append(stock if stock is not None else db.StockBase.init_with_code(code))
         else:
-            stock = db.search_base_by_names_like(item)
-        stocks.extend(stock if isinstance(stock, list) else [stock])
-    return [s for s in stocks if s is not None]
+            stocks.extend(db.search_base_by_names_like(item))
+    return stocks
 
 
 def get_stock_list_current_price(list_type: ListType, print_result=True):
@@ -48,7 +40,3 @@ def get_stock_list_current_price(list_type: ListType, print_result=True):
 
 def get_watch_list_current_price(print_result=True):
     return get_stock_list_current_price(ListType.WATCH, print_result)
-
-
-def get_notice_list_current_price(print_result=True):
-    return get_stock_list_current_price(ListType.NOTICE, print_result)

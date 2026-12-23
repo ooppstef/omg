@@ -1,8 +1,5 @@
-from concurrent.futures import ThreadPoolExecutor
-import stocks.watch_list as watch_list
 import stocks.db as db
 import stocks.ana as ana
-import stocks.market as market
 import stocks.rot as rot_ana
 import stocks.crowd as crowd_ana
 import stocks.etf as etf_ana
@@ -11,32 +8,6 @@ import stocks.style as style_ana
 import stocks.theme as theme_ana
 import stocks.filter.entry as stock_filter
 from stocks.filter.algo import STRATEGIES
-
-
-def my_list():
-    indexes = [
-        ("000001", "上证指数"),
-        ("399001", "深证成指"),
-        ("399006", "创业板指"),
-    ]
-
-    print("=== 大盘指数 ===")
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        results = list(
-            executor.map(lambda x: market.get_index_current_price(x[0], x[1]), indexes)
-        )
-    for index_data in results:
-        if index_data:
-            print(index_data)
-
-    print("\n=== 自选股票 ===")
-    watch_results = watch_list.get_watch_list_current_price()
-    return bool(any(results) or watch_results)
-
-
-def notice():
-    watch_list.get_notice_list_current_price()
-    return True
 
 
 def hot():

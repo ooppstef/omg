@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from stocks import copy_watchlist, db, list_parser, paths
+from stocks import db, list_parser, paths
 
 
 @contextmanager
@@ -64,19 +64,17 @@ class TestLocalDataPaths(unittest.TestCase):
 
             self.assertEqual(target.read_text(encoding="utf-8"), "legacy")
 
-    def test_missing_watchlist_is_initialized_with_supported_sections(self):
+    def test_new_watchlist_only_contains_empty_watch_section(self):
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "my_list.txt"
-            example = Path(tmp) / "my_list.txt.example"
-            example.write_text("# 自选\n\n# 查看\n", encoding="utf-8")
-            with (
-                patch("stocks.list_parser.my_list_path", return_value=path),
-                patch("stocks.list_parser.my_list_example_path", return_value=example),
-            ):
-                sections = list_parser.parse_my_list()
-
-                self.assertEqual(sections, {"自选": [], "查看": []})
-                self.assertTrue(path.exists())
+            for example in (list_parser.my_list_example_path(), Path(tmp) / "missing"):
+                path = Path(tmp) / f"{example.name}.txt"
+                with (
+                    self.subTest(example=example),
+                    patch.object(list_parser, "my_list_path", return_value=path),
+                    patch.object(list_parser, "my_list_example_path", return_value=example),
+                ):
+                    self.assertEqual(list_parser.parse_my_list(), {"自选": []})
+                    self.assertTrue(path.exists())
 
     def test_base_queries_are_safe_before_explicit_data_initialization(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,6 +170,7 @@ class TestLocalDataPaths(unittest.TestCase):
                     path.read_text(encoding="utf-8"),
                     example.read_text(encoding="utf-8"),
                 )
+                self.assertEqual(list_parser.parse_my_list(), {"自选": ["示例股"], "查看": []})
 
     def test_parse_sections_skips_hash_comments(self):
         sections = list_parser.parse_sections(
@@ -180,7 +179,7 @@ class TestLocalDataPaths(unittest.TestCase):
         self.assertEqual(sections["自选"], ["华虹公司"])
         self.assertEqual(sections["查看"], [])
 
-    def test_extract_section_lines_matches_parser_and_merges_repeated_sections(self):
+    def test_parse_sections_merges_repeated_sections(self):
         content = (
             "# 自选\n600519.SH\n# 段内注释\n"
             "# 查看\n000001.SZ\n"
@@ -188,55 +187,6 @@ class TestLocalDataPaths(unittest.TestCase):
         )
         expected = ["600519.SH", "300750.SZ"]
         self.assertEqual(list_parser.parse_sections(content)["自选"], expected)
-        self.assertEqual(copy_watchlist.extract_section_lines(content, "自选"), expected)
-
-    def test_copy_uses_initialized_repo_watchlist(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "my_list.txt"
-            target = Path(tmp) / "target.txt"
-            example = Path(tmp) / "my_list.txt.example"
-            example.write_text("# 自选\n\n# 查看\n", encoding="utf-8")
-            with (
-                patch("stocks.list_parser.my_list_path", return_value=source),
-                patch("stocks.list_parser.my_list_example_path", return_value=example),
-            ):
-                count = copy_watchlist.sync_watchlist(target_path=target)
-
-            self.assertEqual(count, 0)
-            self.assertEqual(target.read_text(encoding="utf-8"), "# 自选\n")
-
-    def test_copy_without_default_source_or_example_keeps_existing_target(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "my_list.txt"
-            example = Path(tmp) / "my_list.txt.example"
-            target = Path(tmp) / "target.txt"
-            original = "# 自选\n已有内容\n"
-            target.write_text(original, encoding="utf-8")
-            with (
-                patch("stocks.list_parser.my_list_path", return_value=source),
-                patch("stocks.list_parser.my_list_example_path", return_value=example),
-                patch("stocks.list_parser.initialize_my_list") as initialize,
-            ):
-                with self.assertRaisesRegex(FileNotFoundError, "源文件不存在"):
-                    copy_watchlist.sync_watchlist(target_path=target)
-
-            initialize.assert_not_called()
-            self.assertFalse(source.exists())
-            self.assertEqual(target.read_text(encoding="utf-8"), original)
-
-    def test_copy_rejects_same_source_and_target(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            watchlist = Path(tmp) / "my_list.txt"
-            original = "# 自选\n000001\n\n# 查看\n000002\n"
-            watchlist.write_text(original, encoding="utf-8")
-
-            with self.assertRaisesRegex(ValueError, "不能相同"):
-                copy_watchlist.sync_watchlist(
-                    source_path=watchlist,
-                    target_path=watchlist,
-                )
-
-            self.assertEqual(watchlist.read_text(encoding="utf-8"), original)
 
 
 if __name__ == "__main__":

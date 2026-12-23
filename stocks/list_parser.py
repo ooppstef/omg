@@ -3,7 +3,8 @@ from pathlib import Path
 from stocks.paths import data_file, exclusive_file_lock, temporary_path_for
 
 
-DEFAULT_LIST_CONTENT = "# 自选\n\n# 查看\n"
+DEFAULT_LIST_CONTENT = "# 自选\n"
+# 旧文件里的「查看」仍是分段边界，避免把观察列表并入复盘自选。
 KNOWN_SECTIONS = frozenset({"自选", "查看"})
 
 

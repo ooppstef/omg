@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import sys
 import types
@@ -13,6 +13,15 @@ from stocks.filter import entry
 
 
 class TestCli(unittest.TestCase):
+    def test_retired_local_watchlist_commands_are_rejected(self):
+        with patch("main_controller.run_command") as dispatch, redirect_stderr(io.StringIO()):
+            for command in ("copy", "notice", "list"):
+                with self.subTest(command=command), patch("sys.argv", ["omg", command]):
+                    with self.assertRaises(SystemExit) as error:
+                        main_controller.main()
+                    self.assertEqual(error.exception.code, 2)
+        dispatch.assert_not_called()
+
     def test_init_command_is_available(self):
         self.assertIn("init", main_controller.COMMANDS)
 
