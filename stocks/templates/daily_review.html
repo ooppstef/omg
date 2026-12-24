@@ -80,6 +80,7 @@
   ::selection { color: var(--ink); background: var(--accent-soft); }
   a { color: inherit; text-decoration: none; }
   button { font: inherit; color: inherit; }
+  .money, .rank-amt { white-space: nowrap; }
   .skip {
     position: absolute;
     left: -9999px;
@@ -681,7 +682,7 @@
   }
   .rank-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 78px 80px;
+    grid-template-columns: minmax(0, 1fr) 78px minmax(80px, max-content);
     gap: 8px;
     padding: 9px 0;
     border-top: 1px solid var(--line);
@@ -994,7 +995,7 @@
     .mood-metric b { font-size: 18px; }
     .mood-metric, .theme-metric, .regime-stat { padding: 9px; }
     .regime-stat b { font-size: 14px; }
-    .rank-row { grid-template-columns: minmax(0,1fr) 68px 70px; gap: 6px; }
+    .rank-row { grid-template-columns: minmax(0,1fr) 68px minmax(80px, max-content); gap: 6px; }
     .rank-name small { white-space: nowrap; }
     .return-item { padding: 8px 4px; }
     .return-item b { font-size: clamp(13px, 3.9vw, 16px); }
