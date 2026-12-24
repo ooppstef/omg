@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 固定外壳：只替换标题与正文占位符。BODY 自带 masthead/toc/main/footer
+<!-- 固定外壳：只替换标题与正文占位符。BODY 自带 masthead/toc/main
      和 8 个 section；不要重复写 html/body/script、skip/progress/to-top。 -->
 <html lang="zh-CN" data-theme="light">
 <head>
@@ -193,7 +193,7 @@
     box-shadow: 0 0 0 100vmax var(--surface);
     clip-path: inset(0 -100vmax);
   }
-  .masthead-top, .masthead-note {
+  .masthead-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -248,9 +248,11 @@
   .tick em { font-size: 15px; font-weight: 600; font-style: normal; margin-left: 10px; }
   .tick strong.up + em.down, .tick strong.down + em.up { font-size: 22px; margin-left: 18px; }
   .tick strong.down + em.down, .tick strong.up + em.up { color: var(--muted); font-weight: 500; }
-  .tick small { display: block; font-size: 12px; color: var(--muted); }
-  .masthead-note { padding: 13px 0; font-size: 12.5px; color: var(--muted); }
-  .masthead-note .mono { font: inherit; white-space: nowrap; }
+  .tick small { display: block; font-size: 12px; color: var(--muted); text-wrap: balance; }
+  .tick small span { display: inline-block; font: inherit; color: inherit; }
+  .masthead > .ticker:last-child { margin-bottom: 16px; }
+  .fact-link { color: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+  .fact-link:hover, .fact-link:focus-visible { color: var(--accent); text-decoration-color: currentColor; }
 
   /* 自选股共用一条零轴，方便对比涨跌幅。 */
   .watch-overview { font-size: 14px; }
@@ -365,7 +367,6 @@
   .section-head > div:not(.section-num) { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
   .section-num { color: var(--accent); font: 600 16px/1 var(--mono); }
   h2 { font-size: 23px; line-height: 1.35; letter-spacing: .015em; margin: 0; font-weight: 650; }
-  .section-sub { color: var(--muted); font-size: 13px; margin: 0; }
   h3 { margin: 0; line-height: 1.45; font-weight: 600; text-wrap: balance; }
   .card {
     background: var(--surface);
@@ -462,6 +463,19 @@
     gap: 20px;
     margin-top: 20px;
   }
+  .session-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+  }
+  .session-table :is(th,td) { padding: 5px 0; text-align: right; }
+  .session-table th { color: var(--muted); font-weight: 500; }
+  .session-table th:first-child { text-align: left; }
+  .session-table tbody tr { border-top: 1px solid var(--line); }
+  .session-table :is(th,td):last-child { font-weight: 650; color: var(--ink); }
+  .session-table thead th:last-child { color: var(--accent); }
+  .panel-grid h3 + .session-table, .panel-grid h3 + .theme-note { margin-top: 10px; }
   .mood-head, .style-head {
     display: flex;
     flex-wrap: wrap;
@@ -685,6 +699,7 @@
   .amt-val { font-family: var(--mono); font-size: 12px; color: var(--muted); text-align: right; font-weight: 400; }
   .amt-note { margin: 10px 0 0; font-size: 13px; color: var(--muted); line-height: 1.6; }
   .callout {
+    overflow-wrap: anywhere;
     margin-top: 20px;
     padding: 14px 16px;
     border: 1px solid var(--line);
@@ -832,7 +847,7 @@
     font-weight: 600;
   }
   .bottom-main { min-width: 0; }
-  .bottom-head, .bottom-pos { padding-right: 58px; }
+  .bottom-card:has(.ring) :is(.bottom-head, .bottom-pos) { padding-right: 58px; }
   .bottom-head { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
   .bottom-head h3 { font-size: 1.1rem; }
   .bottom-head .code { font-family: var(--mono); font-size: 11px; color: var(--muted); }
@@ -869,7 +884,6 @@
     color: var(--ink-2);
   }
   .trigger b { font-family: var(--mono); font-size: 12px; color: var(--accent); letter-spacing: .06em; display: block; margin-bottom: 2px; }
-  .section-note { margin: 14px 0 0; font-size: 13px; color: var(--muted); }
 
   /* Board */
   .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
@@ -890,20 +904,6 @@
   }
   .board-col li b { color: var(--ink); font-weight: 600; }
 
-  /* Footer */
-  .footer { border-top: 1px solid var(--line-strong); padding: 28px 0 36px; }
-  .footer-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
-  .footer h4 { font-size: 14px; color: var(--ink-2); margin: 0 0 6px; }
-  .footer p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.7; }
-  .disclaimer {
-    margin-top: 24px;
-    padding-top: 14px;
-    border-top: 1px solid var(--line);
-    font-size: 13px;
-    color: var(--muted);
-    line-height: 1.7;
-  }
-
   @media (min-width: 1021px) and (max-height: 820px) {
     .masthead { padding-top: 13px; }
     .masthead-top { padding-bottom: 12px; }
@@ -911,7 +911,6 @@
     .with-stocks h1 { font-size: 42px; margin: 12px 0 8px; }
     .with-stocks .dek { font-size: 15px; line-height: 1.65; margin-bottom: 12px; }
     .ticker { padding: 10px 0; }
-    .masthead-note { padding: 10px 0; }
     .section { padding-top: 24px; }
     .section-head { margin-bottom: 12px; }
     .lead-grid { padding-block: 18px; }
@@ -952,7 +951,6 @@
     .edition { font-size: 12px; }
     .masthead-top .toc-actions { grid-area: 1/2/3/3; }
     .tbtn { padding: 0 7px; min-height: 40px; gap: 4px; font-size: 12px; }
-    #print { display: none; }
     .toc-inner { gap: 0; }
     .toc-links { gap: 11px; justify-content: space-between; }
     .toc a { height: 46px; }
@@ -968,20 +966,19 @@
     .tick span { font-size: 12px; }
     .tick strong, .tick strong.up + em.down, .tick strong.down + em.up { font-size: clamp(16px, 4.6vw, 21px); }
     .tick em { font-size: 13px; }
-    .masthead-note { flex-direction: column; align-items: start; font-size: 12px; line-height: 1.5; gap: 3px; padding: 9px 0 10px; }
-    .masthead-note a { display: inline-block; }
+    .masthead > .ticker:last-child { margin-bottom: 10px; }
     .section { padding-top: 24px; scroll-margin-top: 42px; }
     #conclusion { padding-top: 18px; }
     .section-head { gap: 8px; margin-bottom: 12px; }
     .section-head > div:not(.section-num) { gap: 4px 12px; }
     .section-num { font-size: 14px; }
     h2 { font-size: 20px; }
-    .section-sub { font-size: 12px; }
     .panel-grid, .theme-grid, .theme-side, .stock-grid, .board, .rank-grid { gap: 14px; }
     .card:not(.lead-quote,.watch-card), .board-col, .regime-banner { padding: 16px; }
     .lead-grid { padding: 14px 16px 18px; gap: 16px; }
     .lead-quote blockquote { font-size: 20px; margin: 7px 0 11px; line-height: 1.5; }
     .lead-quote .label, .fact { font-size: 12px; }
+    .session-table { font-size: clamp(12px, 3.45vw, 14px); }
     .lead-facts { --gap: 8px; }
     .read-row { gap: 9px; }
     .read-row strong { font-size: 14px; }
@@ -1013,7 +1010,6 @@
     .watch-card { scroll-margin-top: 60px; }
     .bottom-grid { grid-template-columns: 1fr; }
     .ring { top: 15px; right: 15px; }
-    .footer-grid { grid-template-columns: 1fr; gap: 18px; }
     .to-top { right: 8px; bottom: 12px; width: 36px; height: 36px; }
   }
   @media (max-width: 380px) {
@@ -1095,7 +1091,6 @@
     const root = document.documentElement;
     const theme = document.getElementById('theme');
     const toggle = document.getElementById('toggle-details');
-    const print = document.getElementById('print');
     const details = Array.from(document.querySelectorAll('details'));
     const topButton = document.getElementById('to-top');
     const progress = document.getElementById('progress-bar');
@@ -1152,8 +1147,6 @@
       });
       details.forEach(d => d.addEventListener('toggle', syncDetails));
     }
-    setButton(print, '打印', 'M6 8V3h12v5M6 17H3V8h18v9h-3M6 14h12v7H6zM17 11h1');
-    print?.addEventListener('click', () => window.print());
     let closedDetails = [];
     window.addEventListener('beforeprint', () => {
       closedDetails = details.filter(d => !d.open);

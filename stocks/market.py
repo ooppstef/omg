@@ -1,6 +1,7 @@
 import logging
 from datetime import date, datetime, timedelta
 from threading import RLock
+from zoneinfo import ZoneInfo
 
 import adata
 import pandas as pd
@@ -11,6 +12,7 @@ from stocks.util import finite_float
 
 
 _INDEX_LOOKBACK_DAYS = 15
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
 _prev_close_cache = {}
 _cache_lock = RLock()
 
@@ -127,6 +129,43 @@ def _previous_close(index_code, trade_date):
 
     _remember_previous_close(index_code, trade_date_key, previous_close)
     return previous_close
+
+
+def review_index_quotes():
+    """一次取三大指数和深证综指。沪深总额只加两地综指，避免重复计入创业板。"""
+    quotes = ths_quotes.quotes((*ths_quotes.INDEXES, "399106.ZS"))
+    indexes = {}
+    for symbol in ths_quotes.INDEXES:
+        row = quotes.get(symbol)
+        if row and row.get("price") and row.get("as_of") and row.get("pct") is not None:
+            code = symbol.split(".")[0]
+            indexes[code] = StockCurrentPrice(
+                code, row["name"], row["price"], row["pct"], row.get("amount"), row["as_of"]
+            )
+
+    amounts = []
+    stamps = []
+    for symbol in ("000001.ZS", "399106.ZS"):
+        row = quotes.get(symbol, {})
+        amount = finite_float(row.get("amount"))
+        if amount is None or amount <= 0 or not row.get("as_of"):
+            return indexes, None
+        stamp = datetime.fromisoformat(row["as_of"])
+        if stamp.tzinfo is None:
+            return indexes, None
+        stamp = stamp.astimezone(_SHANGHAI)
+        if stamp.hour < 15:
+            return indexes, None
+        stamps.append(stamp)
+        amounts.append(amount)
+    if stamps[0].date() != stamps[1].date():
+        return indexes, None
+    return indexes, {
+        "trade_date": stamps[0].date().isoformat(),
+        "as_of": min(stamps).isoformat(),
+        "amount": sum(amounts),
+        "source": "腾讯行情（上证综指与深证综指成交额合计，元）",
+    }
 
 
 def get_index_current_price(index_code, index_name):

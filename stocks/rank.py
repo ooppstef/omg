@@ -22,9 +22,9 @@ UNIVERSE = "hs_main_cyb_kcb_ex_st"
 CODE_PREFIXES = A_SHARE_CODE_PREFIXES
 _TZ = ZoneInfo("Asia/Shanghai")
 
-# 东财实时榜：push2 / 82.push2 在部分代理环境下不可用，delay 主机可直连
-_EM_SPOT_URL = "https://push2delay.eastmoney.com/api/qt/clist/get"
-_EM_SPOT_FIELDS = "f12,f14,f2,f3,f6,f8"
+# 与强势榜使用同一个东财 clist 首选主机。
+_EM_SPOT_URL = "https://push2delay2.eastmoney.com/api/qt/clist/get"
+_EM_SPOT_FIELDS = "f12,f14,f2,f3,f6,f8,f124"
 _FS_SH = "m:1+t:2,m:1+t:23"
 _FS_SZ = "m:0+t:6,m:0+t:80"
 _FS_HS = f"{_FS_SZ},{_FS_SH}"
@@ -94,6 +94,10 @@ def filter_universe(df: pd.DataFrame) -> pd.DataFrame:
             ),
         }
     )
+    if "quote_ts" in frame:
+        stamps = pd.to_numeric(frame["quote_ts"], errors="coerce")
+        moments = pd.to_datetime(stamps.where(stamps >= 1_000_000_000), unit="s", utc=True, errors="coerce")
+        out["trade_date"] = moments.dt.tz_convert(_TZ).dt.strftime("%Y-%m-%d")
     mask = out["code"].map(_in_universe)
     mask &= ~out["name"].map(_is_st)
     chg_ok = out["change_pct"].map(lambda x: finite_float(x) is not None)
@@ -171,6 +175,7 @@ def _fetch_em_spot_board(fs: str, *, session=None) -> pd.DataFrame:
                     "涨跌幅": item.get("f3"),
                     "成交额": item.get("f6"),
                     "换手率": item.get("f8"),
+                    "quote_ts": item.get("f124"),
                 }
             )
         if expected_total is not None and len(rows) >= expected_total:
@@ -223,6 +228,7 @@ def _row_payload(
     return {
         "code": str(row["code"]),
         "name": str(row["name"]),
+        "trade_date": row.get("trade_date") if pd.notna(row.get("trade_date")) else None,
         "change_pct": float(row["change_pct"]),
         "price": finite_float(row["price"]),
         "amount": amount if amount is not None and amount >= 0 else None,
@@ -347,11 +353,14 @@ def analyze(
         tag_miss += _attach_tags(loser_rows, ind, cons)
 
     observed_at = datetime.now(_TZ).isoformat(timespec="seconds")
+    rows = gainer_rows + loser_rows
+    dates = sorted({row["trade_date"] for row in rows if row["trade_date"]})
+    same_day = len(dates) == 1 and all(row["trade_date"] for row in rows)
     return {
-        "as_of": None,
-        "as_of_dates": [],
+        "as_of": dates[0] if same_day else None,
+        "as_of_dates": dates,
         "observed_at": observed_at,
-        "data_time_status": "provider_trade_date_unavailable",
+        "data_time_status": "ok" if same_day else ("mixed_or_partial" if dates else "provider_trade_date_unavailable"),
         "universe": UNIVERSE,
         "gainers": gainer_rows,
         "losers": loser_rows,

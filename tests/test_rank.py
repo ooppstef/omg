@@ -349,6 +349,7 @@ class TestRankAnalyze(unittest.TestCase):
                                 "f3": 1.5,
                                 "f6": 1e8,
                                 "f8": 2.0,
+                                "f124": 1798099920,
                             }
                         }
                     }
@@ -362,6 +363,15 @@ class TestRankAnalyze(unittest.TestCase):
         self.assertEqual(len(out), 1)
         self.assertEqual(out.iloc[0]["代码"], "600000")
         self.assertEqual(out.iloc[0]["名称"], "甲")
+        self.assertIn("f124", rank._EM_SPOT_FIELDS.split(","))
+        result = rank.analyze(spot_df=out, skip_tags=True)
+        self.assertEqual(result["as_of"], "2026-12-24")
+        self.assertEqual(result["gainers"][0]["trade_date"], "2026-12-24")
+        self.assertEqual(result["gainers"][0]["amount"], 100_000_000)
+        out.loc[1] = {**out.iloc[0], "代码": "600002", "quote_ts": "-"}
+        mixed = rank.analyze(spot_df=out, skip_tags=True)
+        self.assertIsNone(mixed["as_of"])
+        self.assertIsNone(mixed["gainers"][1]["trade_date"])
 
     def test_fetch_em_spot_board_stops_when_total_is_exact_page_size(self):
         class FakeResp:

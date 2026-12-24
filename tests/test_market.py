@@ -7,6 +7,28 @@ from stocks import market
 
 
 class TestIndexCurrentPrice(unittest.TestCase):
+    @patch("stocks.ths_quotes.quotes")
+    def test_review_sums_only_synchronous_shanghai_and_shenzhen_composites(self, quotes):
+        row = {"as_of": "2026-12-24T15:00:00+08:00", "price": 10, "pct": 0, "name": "指数"}
+        quotes.return_value = {
+            "000001.ZS": {**row, "amount": 100}, "399106.ZS": {**row, "amount": 200},
+            "399001.ZS": {**row, "amount": 150}, "399006.ZS": {**row, "amount": 40},
+        }
+        indexes, close = market.review_index_quotes()
+        self.assertEqual(list(indexes), ["000001", "399001", "399006"])
+        self.assertEqual(close["trade_date"], "2026-12-24")
+        self.assertEqual(close["amount"], 300)
+        for invalid in (
+            {"as_of": "2026-12-24T11:30:00+08:00"},
+            {"as_of": "2026-12-23T16:00:00+08:00"},
+            {"as_of": None}, {"amount": None}, {"amount": 0}, {"amount": float("nan")},
+        ):
+            with self.subTest(invalid=invalid):
+                quotes.return_value["399106.ZS"] = {**row, "amount": 200, **invalid}
+                self.assertIsNone(market.review_index_quotes()[1])
+        del quotes.return_value["399106.ZS"]
+        self.assertIsNone(market.review_index_quotes()[1])
+
     def test_stock_list_routes_beijing_to_dated_quotes_and_preserves_order(self):
         with (
             patch("stocks.market.adata.stock.market.list_market_current", return_value=pd.DataFrame([

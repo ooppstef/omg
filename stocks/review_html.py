@@ -3,7 +3,7 @@
 设计约定：
 - `stocks/templates/daily_review.html` 是固定外壳（CSS/JS），只留 `{{TITLE}}` 与 `{{BODY}}`。
 - `BODY` 必须包含 8 个 section：conclusion / market / themes / rank / strength /
-  watch / bottom / board，且自带 masthead、toc、main、footer。
+  watch / bottom / board，且自带 masthead、toc、main。
 - 没有 body 时，可把 Markdown 复盘转换成简化版 HTML（omg chat 兜底）。
 """
 
@@ -15,6 +15,7 @@ import re
 import shutil
 import sys
 from datetime import date, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 from stocks import review_checks
@@ -31,13 +32,13 @@ SECTION_IDS = (
 )
 SECTION_TITLES = {
     "conclusion": "结论",
-    "market": "盘面仪表",
+    "market": "市场",
     "themes": "主线与轮动",
     "rank": "涨跌榜",
     "strength": "近期强势",
-    "watch": "自选操作建议",
-    "bottom": "底部启动与推荐关注",
-    "board": "风险与动作",
+    "watch": "自选股",
+    "bottom": "启动与关注",
+    "board": "下一交易日",
 }
 _TEMPLATE = Path(__file__).with_name("templates") / "daily_review.html"
 _SECTION_RE = re.compile(
@@ -84,7 +85,7 @@ def validate_body(body: str) -> list[str]:
             raise ReviewHTMLError(
                 "HTML body 不要包含 skip / progress / to-top；固定外壳已提供"
             )
-    for marker in ("masthead", "toc", "footer"):
+    for marker in ("masthead", "toc"):
         if marker not in lower:
             raise ReviewHTMLError(f"HTML body 缺少固定版式元素: {marker}")
     if not re.search(r"""<main\b[^>]*\bid\s*=\s*["']main["']""", body, re.I):
@@ -92,9 +93,57 @@ def validate_body(body: str) -> list[str]:
     return found
 
 
+class _ReviewBody(HTMLParser):
+    """去掉旧版固定说明区。只切掉对应的原文区间，不重写行情、链接或 SVG。"""
+
+    _OMIT = {"masthead-note", "section-sub", "section-note", "disclaimer"}
+
+    def __init__(self, source: str):
+        super().__init__()
+        self.source = source
+        self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
+        self.parts = []
+        self.cursor = 0
+        self.skip = None
+        self.depth = 0
+
+    def _offset(self):
+        line, column = self.getpos()
+        return self.lines[line - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if self.skip:
+            if tag == self.skip:
+                self.depth += 1
+            return
+        values = dict(attrs)
+        classes = (values.get("class") or "").split()
+        if tag == "footer" or values.get("id") == "print" or self._OMIT.intersection(classes):
+            self.parts.append(self.source[self.cursor:self._offset()])
+            if tag in {"input", "br", "hr", "img"}:
+                self.cursor = self._offset() + len(self.get_starttag_text())
+                return
+            self.skip, self.depth = tag, 1
+
+    def handle_endtag(self, tag):
+        if tag == self.skip:
+            self.depth -= 1
+            if not self.depth:
+                self.cursor = self.source.index(">", self._offset()) + 1
+                self.skip = None
+
+    def clean(self):
+        self.feed(self.source)
+        self.close()
+        if self.skip:
+            raise ReviewHTMLError(f"复盘片段中的 <{self.skip}> 未闭合")
+        return "".join(self.parts) + self.source[self.cursor:]
+
+
 def render_body(body: str, *, title: str) -> str:
     """把 body fragment 注入固定外壳。"""
     validate_body(body)
+    body = _ReviewBody(body).clean()
     shell = load_template()
     safe_title = html_lib.escape(str(title), quote=False)
     if shell.count("{{TITLE}}") != 1 or shell.count("{{BODY}}") != 1:
@@ -212,7 +261,9 @@ def _section_for_heading(heading: str) -> str:
         return "strength"
     if "自选" in text:
         return "watch"
-    if "底部" in text or "推荐" in text or "观察" in text:
+    if "下一交易日" in text or "次日" in text:
+        return "board"
+    if "底部" in text or "启动" in text or "推荐" in text or "观察" in text:
         return "bottom"
     if "风险" in text or "操作" in text or "关注" in text:
         return "board"
@@ -227,50 +278,46 @@ def split_markdown_sections(markdown: str) -> dict[str, str]:
     """
     sections: dict[str, list[str]] = {section: [] for section in SECTION_IDS}
     seen: set[str] = set()
-    current = "conclusion"
+    current: str | None = "conclusion"
     for line in (markdown or "").replace("\r\n", "\n").split("\n"):
         heading = re.match(r"^##\s+(.+?)\s*$", line)
         if heading:
+            if heading[1].strip().rstrip("：:") in {
+                "数据来源", "数据与时间", "阅读口径", "口径说明", "指标说明",
+                "计算方法", "取数说明", "数据缺口", "免责声明",
+            }:
+                current = None
+                continue
             current = _section_for_heading(heading.group(1))
             if current in seen:
                 sections[current].append(line)
             else:
                 seen.add(current)
             continue
-        sections[current].append(line)
+        if current is not None:
+            sections[current].append(line)
     return {key: "\n".join(value).strip() for key, value in sections.items()}
 
 
 def _fallback_masthead(title: str, data_date: date) -> str:
     return f"""<header class="wrap masthead">
   <div class="masthead-top">
-    <span class="kicker">OMG · A 股日复盘 · {data_date:%Y.%m.%d}</span>
-    <span class="edition">数据日 {data_date:%Y-%m-%d} 收盘 · HTML 自动生成</span>
-  </div>
-  <div class="masthead-seal" aria-hidden="true">
-    <div class="seal"><span>复</span><span>盘</span></div>
-    <small>{data_date:%Y.%m.%d}</small>
+    <span class="kicker">A 股日复盘</span>
+    <span class="edition">数据日 {data_date:%Y-%m-%d}</span>
   </div>
   <h1>{html_lib.escape(title, quote=False)}</h1>
-  <p class="dek">由 omg chat 自动整理并渲染为固定 HTML；状态、分数、<code>action</code> 均为规则标签，不是收益预测。</p>
-  <div class="masthead-note">
-    <span>完整逐票明细以正文为准；数据缺口已在页内标注。</span>
-    <span class="mono">数据日 {data_date:%Y-%m-%d}</span>
-  </div>
 </header>"""
 
 
-def _fallback_nav() -> str:
+def _fallback_nav(parts: dict[str, str]) -> str:
     links = "".join(
         f'<a href="#{section}">{SECTION_TITLES[section]}</a>'
-        for section in SECTION_IDS
+        for section in SECTION_IDS if parts[section]
     )
     return (
-        '<nav class="toc" aria-label="章节导航"><div class="toc-inner">'
+        '<nav class="toc" aria-label="章节导航"><div class="wrap toc-inner">'
         f'<div class="toc-links">{links}</div>'
-        '<div class="toc-actions"><button class="tbtn" id="toggle-details" type="button">展开明细</button>'
-        '<button class="tbtn" id="theme" type="button">夜间</button>'
-        '<button class="tbtn" id="print" type="button">打印</button></div>'
+        '<div class="toc-actions"><button class="tbtn" id="theme" type="button">夜间</button></div>'
         "</div></nav>"
     )
 
@@ -281,9 +328,10 @@ def render_markdown(markdown: str, *, title: str, data_date: str | date) -> str:
     parts = split_markdown_sections(markdown)
     sections: list[str] = []
     for index, section in enumerate(SECTION_IDS, start=1):
-        content = markdown_to_html(parts.get(section, "")) or (
-            '<p class="muted">本轮该维度未返回可用内容（缺口）。</p>'
-        )
+        content = markdown_to_html(parts[section])
+        if not content:
+            sections.append(f'<section id="{section}" hidden></section>')
+            continue
         sections.append(
             f"""  <section class="section" id="{section}">
     <div class="section-head"><span class="section-num">{index:02d}</span><div><h2>{SECTION_TITLES[section]}</h2></div></div>
@@ -293,14 +341,10 @@ def render_markdown(markdown: str, *, title: str, data_date: str | date) -> str:
     body = "\n".join(
         [
             _fallback_masthead(title, target),
-            _fallback_nav(),
+            _fallback_nav(parts),
             '<main id="main" class="wrap">',
             *sections,
             "</main>",
-            '<footer class="wrap footer"><div class="footer-grid">'
-            "<div><h4>数据来源</h4><p>omg tools 与公开资料；由 omg 自动渲染为 HTML。</p></div>"
-            "<div><h4>口径</h4><p>状态/分数为规则标签，<code>space</code>/<code>action</code>/<code>s_risk</code> 非收益预测；缺口已在页内标注。</p></div>"
-            "</div><p class=\"disclaimer\">仅供学习、研究与个人工作流自动化，不构成投资建议或交易指令。</p></footer>",
         ]
     )
     return render_body(body, title=title)
@@ -412,7 +456,9 @@ def deliver(
         rendered = render_body(content, title=title)
     else:
         rendered = render_markdown(content, title=title, data_date=target)
-    rendered = review_checks.checked_html(rendered, target, evidence or {})
+    rendered = review_checks.checked_html(
+        rendered, target, evidence or {}, report_gap=lambda msg: print(msg, file=sys.stderr)
+    )
     out = Path(output).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(rendered, encoding="utf-8")

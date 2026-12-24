@@ -308,7 +308,8 @@ class TestTools(unittest.TestCase):
                 "state": "主升",
                 "metrics": {"limit_up": 80},
                 "reasons": ["赚钱效应全面"],
-                "pools": {"zt": [{"代码": "000001"}], "zb": [], "dt": [], "prev": []},
+                "pools": {"zt": [{"代码": "000001", "封板资金": 68658147}, {"代码": "000002", "封板资金": "-"}],
+                          "zb": [], "dt": [], "prev": []},
             }
         ],
     )
@@ -317,6 +318,7 @@ class TestTools(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertNotIn("pools", result["data"][0])
+        self.assertEqual(result["data"][0]["seal_amounts"], {"000001": 68658147})
 
     @patch("stocks.mood.analyze", return_value=[{"state": "主升"}])
     def test_mood_uses_environment_default_days(self, mock_analyze):

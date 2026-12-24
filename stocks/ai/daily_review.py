@@ -4,7 +4,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from stocks import review_data
+from stocks import review_checks, review_data
 from stocks.ai import tools
 from stocks.util import load_dotenv
 
@@ -37,8 +37,14 @@ def collect(*, timing=False):
         ThreadPoolExecutor(max_workers=5) as pool,
     ):
         fetched = dict(zip(MARKET_TOOLS, pool.map(_fetch, MARKET_TOOLS)))
+        results = {name: result for name, (result, _) in fetched.items()}
+        listing = results.get("list", {}).get("data") or {}
+        close = listing.get("sh_sz_close")
+        if close and (day := review_checks.data_day(results)) and close["trade_date"] != day:
+            listing["sh_sz_close"] = None
+            listing["errors"].append(f"沪深成交额日期 {close['trade_date']} 与复盘日 {day} 不符")
+            review_data.mark_stale(tools._index_snapshot)
         review_data.discard_failures()
-    results = {name: result for name, (result, _) in fetched.items()}
     if timing:
         seconds = time.perf_counter() - started
         details = " ".join(f"{k}={t:.2f}s" for k, (_, t) in fetched.items())

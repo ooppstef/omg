@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
+
+from stocks import mood, review_data, strength
 from stocks.mood import (
     STATE_ICE,
     STATE_REPAIR,
@@ -20,6 +23,41 @@ from stocks.mood import (
 
 
 class TestMoodMetrics(unittest.TestCase):
+    def test_cached_duplicates_refetch_only_bad_pool_and_share_the_checked_rows(self):
+        first = {"代码": "002133", "名称": "广宇集团", "连板数": 1, "封板资金": 1234}
+        second = {"代码": "002133", "名称": "兆威机电", "连板数": 3, "封板资金": 9999}
+        stale = {"date": "20261216", "zt": [first, second], "zb": [], "dt": [],
+                 "prev": [{"代码": "000001", "涨跌幅": 5}], "errors": []}
+        valid = [first, {**second, "代码": "003021"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mood_history.json"
+            path.write_text(json.dumps({"20261216": stale}))
+            with (
+                patch.object(mood.paths, "data_file", return_value=path),
+                patch.object(mood, "_recent_calendar_dates", return_value=["20261216"]),
+                patch.object(mood, "recent_date", return_value="2026-12-24"),
+                patch("akshare.stock_zt_pool_em", side_effect=[pd.DataFrame([first, first]), pd.DataFrame(valid)]) as fetch,
+                patch("akshare.stock_zt_pool_previous_em") as previous,
+                review_data.snapshot(),
+            ):
+                history = fetch_mood_history(1)
+                self.assertEqual(strength._fetch_zt_rows("2026-12-16"), valid)
+            self.assertEqual(fetch.call_count, 2)
+            previous.assert_not_called()
+            self.assertEqual(history[0]["metrics"]["premium"], 5)
+            self.assertEqual(json.loads(path.read_text())["20261216"], {**stale, "zt": valid})
+
+    def test_bad_pool_never_enters_strength_and_empty_snapshot_can_retry(self):
+        frame = pd.DataFrame([{"代码": "002133"}] * 2)
+        with patch("akshare.stock_zt_pool_em", side_effect=[frame, frame, pd.DataFrame(), frame.head(1)]) as fetch:
+            with self.assertRaisesRegex(ValueError, "重复证券代码"):
+                strength._fetch_zt_rows("2026-12-16")
+            with review_data.snapshot():
+                self.assertEqual(strength._fetch_zt_rows("2026-12-16"), [])
+                review_data.discard_failures()
+                self.assertEqual(strength._fetch_zt_rows("2026-12-16"), [{"代码": "002133"}])
+        self.assertEqual(fetch.call_count, 4)
+
     def test_zhaban_rate(self):
         self.assertAlmostEqual(zhaban_rate(10, 10), 0.5)
         self.assertAlmostEqual(zhaban_rate(0, 0), 0.0)

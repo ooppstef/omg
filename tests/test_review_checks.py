@@ -6,6 +6,16 @@ from stocks import review_checks
 
 
 class TestReviewChecks(unittest.TestCase):
+    def test_industry_badge_is_separate_from_stock_name(self):
+        catalog = (
+            {"300488": "恒锋工具", "300024": "机器人"},
+            {"恒锋工具": {"300488"}, "机器人": {"300024"}},
+        )
+        head = '<h3>恒锋工具<span class="code">300488</span></h3><span class="badge ghost">机器人执行器</span>'
+        self.assertEqual(review_checks.find_identity_conflicts(head, catalog), [])
+        wrong = head.replace("恒锋工具", "机器人")
+        self.assertEqual(review_checks.find_identity_conflicts(wrong, catalog)[0]["code"], "300488")
+
     def test_explicit_code_name_conflict_is_reported_in_both_orders(self):
         catalog = (
             {"300473": "德尔股份", "300258": "精锻科技"},

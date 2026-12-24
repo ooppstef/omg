@@ -299,7 +299,27 @@ def _recent_calendar_dates(n: int) -> list[str]:
     return [day.strftime("%Y%m%d") for day in dates if day.weekday() < 5]
 
 
-def fetch_pools_for_date(trade_date: str) -> dict[str, Any]:
+def _duplicate_codes(rows):
+    codes = [row["代码"] for row in rows if row.get("代码")]
+    return len(codes) != len(set(codes))
+
+
+def fetch_pool(fetcher, trade_date):
+    """重复代码可能挤掉其他股票，不能直接去重或取最后一笔封单。"""
+    with force_direct_http():
+        for attempt in range(2):
+            rows = _as_records(fetcher(date=trade_date))
+            if not rows:
+                if attempt:
+                    break
+                review_data.mark_stale(fetch_pool, fetcher, trade_date)
+                return []
+            if not _duplicate_codes(rows):
+                return rows
+    raise ValueError(f"{trade_date} 行情池重复证券代码")
+
+
+def fetch_pools_for_date(trade_date: str, *, cached=None) -> dict[str, Any]:
     ak = _import_ak()
     result: dict[str, Any] = {
         "date": trade_date,
@@ -315,16 +335,18 @@ def fetch_pools_for_date(trade_date: str) -> dict[str, Any]:
         "dt": ak.stock_zt_pool_dtgc_em,
         "prev": ak.stock_zt_pool_previous_em,
     }
-
-    def fetch(fn):
-        with force_direct_http():
-            return _as_records(review_data.shared(fn, date=trade_date))
+    if cached:
+        result.update(cached)
+        for key in cached:
+            fetchers.pop(key, None)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        pending = {key: pool.submit(fetch, fn) for key, fn in fetchers.items()}
+        pending = {key: pool.submit(review_data.shared, fetch_pool, fn, trade_date) for key, fn in fetchers.items()}
         for key, task in pending.items():
             try:
                 result[key] = task.result()
+                if cached and not result[key]:
+                    result["errors"].append(f"{key}:empty")
             except Exception as exc:
                 result["errors"].append(f"{key}:{type(exc).__name__}")
     return result
@@ -352,7 +374,13 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
     for d in candidates:
         if len(rows) >= n:
             break
-        pools = cache.get(d) or fetch_pools_for_date(d)
+        pools = cache.get(d)
+        if pools:
+            clean = {key: pools[key] for key in ("zt", "zb", "dt", "prev") if not _duplicate_codes(pools[key])}
+            if len(clean) < 4:
+                pools = fetch_pools_for_date(d, cached=clean)
+        else:
+            pools = fetch_pools_for_date(d)
         errors = pools.get("errors", [])
         day = f"{d[:4]}-{d[4:6]}-{d[6:8]}"
         if any(e.split(":", 1)[0] in {"zt", "zb", "dt"} for e in errors) or not (
@@ -366,7 +394,7 @@ def fetch_mood_history(days: Optional[int] = None) -> list[dict[str, Any]]:
         )
         if not metrics.get("ok"):
             continue
-        if cache_path and d < today and not errors and d not in cache:
+        if cache_path and d < today and not errors and pools is not cache.get(d):
             cache[d] = pools
             updated = True
         state, reasons = classify_mood(metrics)

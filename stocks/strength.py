@@ -1066,6 +1066,18 @@ def _sentiment_from_zt(zt_rows: list) -> dict:
     }
 
 
+def _industry_summary(sentiment: dict) -> str:
+    """用实际家数描述行业分布，避免把并列第一写成某个行业独占。"""
+    sample = sentiment.get("industry_sample")
+    counts = sentiment.get("industry_counts") or {}
+    if not sample or not counts:
+        return ""
+    top = sorted(counts.items(), key=lambda item: -item[1])[:2]
+    names = "、".join(f"{name} {count} 只" for name, count in top)
+    total = sum(count for _, count in top)
+    return f"{names}，合计占 {total / sample:.1%}（{total}/{sample} 只）"
+
+
 def compute_regime(
     concept_scores: list,
     *,
@@ -1073,8 +1085,9 @@ def compute_regime(
     style_state: Optional[str] = None,
 ) -> dict:
     """概念板块截面 + 涨停池 + 风格 → 市场结构标签（描述性规则，非预测）。"""
-    ret5 = [r.get("ret5") for r in (concept_scores or []) if r.get("ret5") is not None]
-    metrics: dict[str, Any] = {"n_concepts": len(ret5)}
+    ret5 = [v for r in (concept_scores or []) if (v := finite_float(r.get("ret5"))) is not None]
+    up_count = sum(v > 0 for v in ret5)
+    metrics: dict[str, Any] = {"n_concepts": len(ret5), "up_count_5d": up_count}
     if len(ret5) < 20:
         return {
             "regime": REGIME_UNKNOWN,
@@ -1086,7 +1099,7 @@ def compute_regime(
     concepts = concept_scores or []
     ordered = sorted(ret5, reverse=True)
     top_n = max(3, len(ordered) // 10)
-    up_ratio = _share(ret5, lambda v: v > 0)
+    up_ratio = up_count / len(ret5)
     median5 = _median(ret5)
     top_decile = _mean(ordered[:top_n])
     dispersion = (
@@ -1135,23 +1148,18 @@ def compute_regime(
     reasons: list[str] = []
     if up_ratio is not None and median5 is not None:
         reasons.append(
-            f"概念 5 日上涨占比 {up_ratio * 100:.0f}%（{len(ret5)} 个概念，中位数 {median5:+.2f}%）"
+            f"{len(ret5)} 个概念板块中，{up_count} 个近 5 日累计上涨（{up_ratio:.1%}），"
+            f"5 日涨跌幅中位数 {median5:+.2f}%"
         )
     if dispersion is not None:
         reasons.append(
-            f"Top十分位 − 中位数 = {dispersion:+.1f}pp（越大越集中在少数题材）"
+            f"涨幅前 10% 的概念与中位数相差 {dispersion:+.1f} 个百分点"
         )
     reasons.append(
         f"上涨概念中上涨家数占比≤40%的占比 {narrow_share * 100:.0f}%"
     )
-    if hhi is not None:
-        line = f"涨停行业 HHI {hhi:.4f}"
-        if sent.get("industry_sample"):
-            line += f"（有行业信息 {sent['industry_sample']} 只，集中度受样本量影响）"
-        if sent.get("max_industry"):
-            share = float(sent.get("max_industry_share") or 0.0)
-            line += f"，最大行业 {sent['max_industry']} 占 {share * 100:.0f}%"
-        reasons.append(line)
+    if summary := _industry_summary(sent):
+        reasons.append(summary)
     if style_state:
         reasons.append(f"风格标签 {style_state}")
 
@@ -2039,11 +2047,9 @@ def _fetch_zt_rows(quote_date: Optional[str]) -> list:
     except ImportError as exc:  # pragma: no cover - 依赖缺失属环境问题
         raise RuntimeError("需要 akshare 才能取涨停池") from exc
 
-    from stocks.util import force_direct_http
+    from stocks.mood import fetch_pool
 
-    with force_direct_http():
-        frame = shared(ak.stock_zt_pool_em, date=str(quote_date).replace("-", ""))
-    return frame.to_dict(orient="records") if frame is not None and not frame.empty else []
+    return shared(fetch_pool, ak.stock_zt_pool_em, str(quote_date).replace("-", ""))
 
 
 # ---------------------------------------------------------------- 组装
@@ -2062,11 +2068,12 @@ def _market_context_lines(regime: dict, style_info: dict, sentiment: dict) -> li
     if regime.get("regime"):
         metrics = regime.get("metrics") or {}
         up_ratio = finite_float(metrics.get("up_ratio_5d"))
-        lines.append(
-            f"结构={regime['regime']}（置信度 {regime.get('confidence')}；"
-            f"概念5日上涨占比 {(up_ratio or 0) * 100:.0f}%，"
-            f"Top十分位−中位数 {metrics.get('dispersion')}pp）"
-        )
+        line = f"结构={regime['regime']}（置信度 {regime.get('confidence')}）"
+        if up_ratio is not None:
+            line += f"，近 5 日累计上涨的概念占 {up_ratio:.1%}"
+        if metrics.get("dispersion") is not None:
+            line += f"，Top十分位−中位数 {metrics['dispersion']}pp"
+        lines.append(line)
     if style_info.get("state"):
         benchmark = style_info.get("benchmark") or {}
         line = f"风格={style_info['state']}"
@@ -2079,8 +2086,8 @@ def _market_context_lines(regime: dict, style_info: dict, sentiment: dict) -> li
             parts.append(f"高度 {sentiment['height']} 板")
         if sentiment.get("first_board_ratio") is not None:
             parts.append(f"首板占比 {sentiment['first_board_ratio'] * 100:.0f}%")
-        if sentiment.get("industry_hhi") is not None:
-            parts.append(f"行业HHI {sentiment['industry_hhi']:.4f}")
+        if summary := _industry_summary(sentiment):
+            parts.append(summary)
         lines.append("情绪=" + "，".join(parts))
     return lines
 

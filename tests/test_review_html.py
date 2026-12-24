@@ -25,6 +25,38 @@ def minimal_body() -> str:
 
 
 class TestReviewHTML(unittest.TestCase):
+    def test_render_removes_legacy_explanations_and_print_but_keeps_market_data(self):
+        body = minimal_body().replace(
+            'head</header>',
+            '<div class="masthead-note"><div>行情快照</div>接口日志</div></header>',
+        ).replace(
+            'nav</nav>',
+            '<button id="print">打印</button><button id="theme">夜间</button></nav>',
+        ).replace(
+            '<h2>market</h2>',
+            '<h2>市场</h2><p class="muted section-sub">阅读提示</p>'
+            '<div class="ticker">成交额 11,983 亿</div><p class="section-note">指标解释</p>'
+            '<details><summary>领涨股</summary><b>恒锋工具</b></details>',
+        )
+        page = review_html.render_body(body, title="测试")
+        for unwanted in ("行情快照", "接口日志", "打印", "阅读提示", "指标解释", "<footer"):
+            self.assertNotIn(unwanted, page)
+        for keep in ("成交额 11,983 亿", "夜间", "恒锋工具", "<summary>领涨股</summary>"):
+            self.assertIn(keep, page)
+
+    def test_partial_markdown_has_no_generated_commentary_or_links_to_empty_sections(self):
+        page = review_html.render_markdown(
+            "## 口径说明\n行情快照\n## 自选股\n维宏股份 +12.26%\n## 免责声明\n仅供学习",
+            title="复盘", data_date="2026-12-24",
+        )
+        self.assertIn('href="#watch"', page)
+        self.assertIn("维宏股份 +12.26%", page)
+        self.assertNotIn("行情快照", page)
+        self.assertIn('<section id="market" hidden>', page)
+        self.assertNotIn('href="#market"', page)
+        for text in ("该维度未返回", "HTML 自动生成", "完整逐票明细", "规则标签", "仅供学习", "打印", "<footer"):
+            self.assertNotIn(text, page)
+
     def test_render_body_injects_shell_and_title(self):
         html = review_html.render_body(minimal_body(), title="测试复盘")
         self.assertIn("<title>测试复盘</title>", html)
@@ -169,7 +201,8 @@ class TestReviewHTML(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             rendered = output.read_text(encoding="utf-8")
             self.assertIn("数据日 2026-12-22", rendered)
-            self.assertIn("数据缺口（688489", rendered)
+            self.assertIn("数据缺口（688489", result.stderr)
+            self.assertNotIn("数据缺口", rendered)
             self.assertNotIn("28.1pp", rendered)
 
     def test_render_cli_writes_work_copy(self):
@@ -198,6 +231,30 @@ class TestReviewHTML(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(output.is_file())
             self.assertIn('id="conclusion"', output.read_text(encoding="utf-8"))
+
+    def test_cli_merges_supplements_and_checks_both_html_and_markdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "out.html"
+            first = root / "market.json"
+            first.write_text(json.dumps({"mood": {"data": [{"trade_date": "2026-12-24"}]}}))
+            cmd = [sys.executable, "scripts/render_daily_review.py", "-", "--evidence", str(first),
+                   "--no-archive", "--output", str(output)]
+            for code, value in (("000700", "6.86581467E7"), ("600579", "3486717.0")):
+                extra = root / f"{code}.json"
+                data = {"ok": True, "data": {"rows": [{"code": code, "涨停封单额[20261224]": value}]}}
+                extra.write_text(json.dumps({"wencai_zt": data} if code == "000700" else data))
+                cmd.extend(["--supplement", str(extra)])
+            for content in (
+                "## 自选\n- 000700 封单 6.87 亿\n- 600579 封单 {{seal_amount:600579}}",
+                minimal_body().replace("<h2>watch</h2>", "<p>000700 封单 6.87 亿</p><p>600579 封单 {{seal_amount:600579}}</p>"),
+            ):
+                result = subprocess.run(cmd, input=content, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                page = output.read_text(encoding="utf-8")
+                self.assertIn("6,866 万元", page)
+                self.assertIn("349 万元", page)
+                self.assertNotIn("6.87 亿", page)
 
 
 class TestChatHTMLReview(unittest.TestCase):
@@ -277,7 +334,8 @@ class TestChatHTMLReview(unittest.TestCase):
             self.assertIn("数据日 2026-12-21 星期一", rendered)
             self.assertNotIn("数据日 2026-12-22", rendered)
             self.assertNotIn("精锻科技 <b>300473", rendered)
-            self.assertIn("数据缺口（300473", rendered)
+            self.assertNotIn("数据缺口", rendered)
+            self.assertIn("—；精锻科技", rendered)
             self.assertIn("精锻科技 300258：最高 +2.50%", rendered)
 
     @patch("stocks.ai.chat._deliver_html_review", return_value="/tmp/review.html")

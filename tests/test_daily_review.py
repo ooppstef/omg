@@ -20,8 +20,56 @@ class TestDailyReview(unittest.TestCase):
     def setUp(self):
         tools.clear_tool_cache()
         self.addCleanup(tools.clear_tool_cache)
+        # 默认覆盖逐指数补查路径，避免让自选行情的 mock 同时充当指数报价。
+        quote_batch = patch.object(market, "review_index_quotes", return_value=({}, None))
+        self.review_quotes = quote_batch.start()
+        self.addCleanup(quote_batch.stop)
+
+    def test_review_uses_one_index_snapshot_and_falls_back_only_for_missing_index(self):
+        day = "2026-12-24"
+        close = {"trade_date": day, "amount": 300}
+        self.review_quotes.return_value = ({
+            code: StockCurrentPrice(code, code, 10, 1, 100, day)
+            for code in ("000001", "399001")
+        }, close)
+        with (
+            patch.object(daily_review, "MARKET_TOOLS", ("list", "watch_advice")),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=[]),
+            patch.object(market, "get_index_current_price", return_value=StockCurrentPrice(
+                "399006", "创业板指", 10, 1, 50, day
+            )) as missing,
+            patch.object(ana, "concept_strength_top10", return_value={}),
+        ):
+            results = daily_review.collect()
+        self.review_quotes.assert_called_once_with()
+        missing.assert_called_once_with("399006", "创业板指")
+        data = results["list"]["data"]
+        self.assertEqual(data["sh_sz_close"], close)
+        self.assertEqual(len(data["indexes"]), 3)
+        self.assertEqual(data["indexes"], results["watch_advice"]["data"]["indexes"])
+
+    def test_review_rejects_previous_close_and_allows_same_batch_retry(self):
+        def snapshot(day, amount):
+            rows = {
+                code: StockCurrentPrice(code, code, 10, 1, 100, day)
+                for code in ("000001", "399001", "399006")
+            }
+            return rows, {"trade_date": day, "amount": amount}
+
+        self.review_quotes.side_effect = [snapshot("2026-12-23", 200), snapshot("2026-12-24", 300)]
+        with (
+            review_data.snapshot(),
+            patch.object(daily_review, "MARKET_TOOLS", ("list", "strength")),
+            patch.object(strength, "analyze", return_value={"quote_trade_date": "2026-12-24"}),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=[]),
+        ):
+            result = daily_review.collect()["list"]
+            self.assertIsNone(result["data"]["sh_sz_close"])
+            self.assertIn("2026-12-23", result["data"]["errors"][0])
+            self.assertEqual(tools.call("list")["data"]["sh_sz_close"]["amount"], 300)
 
     def test_batch_shares_quotes_and_preserves_different_hot_limits(self):
+        self.review_quotes.side_effect = TimeoutError("timeout")
         day = "2026-12-21"
         rows = [(f"行业{i}", i) for i in range(15)]
         quote = StockCurrentPrice("600000", "样本", 10, 1, 100, day)
@@ -175,6 +223,7 @@ class TestDailyReview(unittest.TestCase):
         with (
             review_data.snapshot(),
             patch.object(daily_review, "MARKET_TOOLS", ("hot", "watch_advice")),
+            patch.object(market, "get_index_current_price", return_value=None),
             patch.object(ths_sync, "fetch_self_stocks", return_value=[]),
             patch.object(watch_advice, "analyze", return_value={"items": []}),
             patch.object(ana, "concept_strength_top10", side_effect=[

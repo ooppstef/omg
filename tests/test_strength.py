@@ -452,6 +452,20 @@ class TestSentiment(unittest.TestCase):
 
 
 class TestRegime(unittest.TestCase):
+    def test_counts_positive_five_day_returns_and_tied_industries(self):
+        concepts = [{"ret5": x} for x in ([1] * 70 + [0] + [-2] * 450 + [None, float("nan")])]
+        regime = strength.compute_regime(concepts, sentiment={
+            "ok": True, "industry_sample": 62, "industry_hhi": 0.0806,
+            "industry_counts": {"汽车零部": 11, "通用设备": 11, "通信设备": 3},
+        })
+        metrics = regime["metrics"]
+        self.assertEqual(metrics["n_concepts"], 521)
+        self.assertEqual(metrics["up_count_5d"], 70)
+        self.assertEqual(metrics["up_ratio_5d"], 0.134)
+        self.assertEqual(metrics["industry_hhi"], 0.0806)
+        self.assertIn("汽车零部 11 只、通用设备 11 只，合计占 35.5%", " ".join(regime["reasons"]))
+        self.assertNotIn("HHI", " ".join(regime["reasons"]))
+
     def test_theme_huddle_beats_defensive_style(self):
         concepts = [
             *[_board(f"BK{i:03d}", f"弱{i}", f109=-5.0, f3=-1.0, f104=2, f105=8) for i in range(22)],
@@ -485,7 +499,7 @@ class TestRegime(unittest.TestCase):
             style_state=None,
         )
         self.assertEqual(regime["regime"], strength.REGIME_DOWN)
-        self.assertIn("概念 5 日上涨占比 0%", regime["reasons"][0])
+        self.assertIn("0 个近 5 日累计上涨（0.0%）", regime["reasons"][0])
 
     def test_defensive_regime_in_narrow_dispersion_window(self):
         concepts = [

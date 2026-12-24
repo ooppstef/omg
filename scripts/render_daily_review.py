@@ -5,7 +5,7 @@
     python scripts/render_daily_review.py output/review_body.html \
         --title "A 股日复盘 · 数据日 2026-10-27" --date 2026-10-27 --archive
 
-body 是 HTML 片段，自带 masthead / toc / main / footer，并包含 8 个 section：
+body 是 HTML 片段，自带 masthead / toc / main，并包含 8 个 section：
 conclusion / market / themes / rank / strength / watch / bottom / board。
 Markdown 也可作为兜底输入，渲染成同一套外壳。
 """
@@ -34,6 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("body", help="HTML body 文件，或 - 从 stdin 读取")
     parser.add_argument("--title", default=None, help="页面标题")
     parser.add_argument("--evidence", type=Path, help="本轮 stocks.ai.daily_review 输出的行情 JSON")
+    parser.add_argument("--supplement", type=Path, action="append", default=[],
+                        help="本轮问财或龙头补查 JSON，可重复传入")
     parser.add_argument(
         "--date",
         dest="data_date",
@@ -75,6 +77,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         content = _read_body(args.body)
         evidence = json.loads(args.evidence.read_text(encoding="utf-8")) if args.evidence else {}
+        for path in args.supplement:
+            extra = json.loads(path.read_text(encoding="utf-8"))
+            for result in ([extra] if "ok" in extra else extra.values()):
+                review_checks.add_supplement(evidence, result)
         day = args.data_date or review_checks.data_day(evidence) or review_checks.declared_day(content)
         if not day:
             parser.error("无法确认复盘数据日，请提供 --date 或 --evidence")

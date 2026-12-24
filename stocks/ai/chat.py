@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from typing import Any, Optional
 
-from stocks import review_data
+from stocks import review_checks, review_data
 from stocks.ai import daily_review
 from stocks.ai import skills as ai_skills
 from stocks.ai import tools as ai_tools
@@ -33,7 +33,7 @@ SYSTEM = """你是 A 股行情助手，运行在 omg chat 中。
 6. 控制篇幅：宁短勿水。不要大段表格或逐日罗列；只保留拐点/极值/代表项。
 7. 操作/关注建议必须能回溯到刚取到的 tool 证据；用「宜/不宜/优先观察」表述。
 8. 禁止：具体仓位比例、目标价、下单指令、保证收益话术。这不是投顾荐股。
-9. 跨 tool 先核对 as_of/as_of_dates/trade_date/实时时点；observed_at 只是请求观察时间。rank 没有交易日期，必须标为未验证；错位或盘中数据必须标明，不能冒充同一收盘日。
+9. 跨 tool 先核对 as_of/as_of_dates/trade_date/实时时点。observed_at 只是请求观察时间。rank 逐股核对 trade_date。缺日期、错位或盘中数据不能冒充同一收盘日。
 10. mood/style/rot/ETF/strength 的状态与分数是描述性启发式标签，不是预测概率或已验证 alpha；证据冲突或不足时允许不下主线结论。strength 的 score 是截面分位，禁止当成上涨概率。
 """
 
@@ -47,13 +47,13 @@ SYSTEM_RESEARCH = """当前为 research 模式：
 7. 主线或主题确认至少需要两类独立证据；rank 是涨跌两端截面，不能代表全市场宽度。新闻无一手确认时只写可能催化，不写确定因果。
 """
 
-SYSTEM_HTML_REVIEW = """当前启用 omg-daily-review：最终交付必须是固定版式 HTML，不是 Markdown 全文。
-**本段 HTML 要求优先于 skill 文档中的 Markdown 输出模板。**
-1. 优先输出完整 HTML body 片段：自带 masthead / toc / main / footer，main 内包含 8 个 section id：conclusion / market / themes / rank / strength / watch / bottom / board。
-2. 不要输出 <html> / <body> / <script>；固定外壳由 CLI 的 review_html 渲染器提供。
-3. 正文完成后由 CLI 渲染并归档；不要在正文里声称“已归档”或编造文件路径。
-4. 若无法输出 HTML body，则输出 Markdown 草稿，CLI 会转换；仍不要声称已归档。
-5. 不要额外输出 Markdown 摘要或文件路径；CLI 会打印归档路径。
+SYSTEM_HTML_REVIEW = """当前启用 omg-daily-review。以下日复盘交付要求优先于通用研究模式的篇幅、格式及缺项说明要求。
+1. 只输出 HTML 正文片段，含 masthead、toc、main，保留 conclusion / market / themes / rank / strength / watch / bottom / board 八个 section id。外壳、归档和文件路径由 CLI 处理。
+2. 保留复盘判断和依据，特别是跨日变化、个股与板块的分歧、量价背离、实际业务进展、关键风险及继续或撤销观察的条件。不按篇幅删分析，不复述整张图表，不强行补齐没有依据的观点。
+3. 有价值的分析直接写在对应正文里。清理页首注释、章节副标题、页脚、打印按钮、教学、公式、免责声明、取数过程、采集时间、字段名和缺项清单。折叠区可放有增量的证据。
+4. 仍须在内部核对证据、交易日和同名证券。冲突、缺失或无法确认的数据及依赖它们的判断直接省略。重要公告可把链接附在事实本身。盘中数据不得当作收盘。
+5. 不输出 <html>、<body>、<script> 或额外摘要。无法输出 HTML 时按相同精简要求给出 Markdown 草稿。
+6. 金额交给渲染器换算，写「封单 {{seal_amount:六位代码}}」「成交额 {{amount:六位代码}}」「{{main_inflow:六位代码}}」「沪深两市全天成交额 {{sh_sz_amount}}」。填实际证券代码，不另写单位。主力资金会自动带流入或流出方向。
 """
 
 _LIMIT_RESULT = {"ok": False, "data": None, "error": "已达本轮 tool 调用上限"}
@@ -91,14 +91,13 @@ def _review_evidence(messages: list[dict]) -> dict:
         if call_id == "daily_market":
             evidence.update(json.loads(message["content"]))
             continue
-        if name not in {"strength", "leaders", "list", "mood", "style", "watch_advice"}:
+        if name not in {"strength", "leaders", "wencai", "list", "mood", "style", "rank", "watch_advice"}:
             continue
         result = json.loads(message["content"])
         if not result.get("ok"):
             continue
-        if name == "leaders" and name in evidence:
-            # 每条主题线可独立调用一次，保留各池逐票证据。
-            evidence[name]["data"]["leaders"].extend(result["data"]["leaders"])
+        if name in {"leaders", "wencai"}:
+            review_checks.add_supplement(evidence, result)
         else:
             evidence[name] = result
     return evidence
@@ -324,7 +323,7 @@ def _bootstrap(
 
 def _deliver_html_review(answer: str, messages: list[dict]) -> Optional[str]:
     """只为本轮日复盘生成 HTML，使用本轮行情的交易日。"""
-    from stocks import review_checks, review_html
+    from stocks import review_html
 
     if not review_html.should_deliver(answer):
         return None

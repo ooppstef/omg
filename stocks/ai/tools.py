@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 from stocks import review_data
 from stocks.review_data import shared
 from stocks.ai import search as ai_search
-from stocks.util import env_int
+from stocks.util import env_int, finite_float
 
 _STDOUT_LOCK = threading.Lock()
 _TZ = ZoneInfo("Asia/Shanghai")
@@ -185,6 +185,7 @@ def _market_args(name: str, args: dict) -> dict:
 
 def _tool_mood(args: dict) -> dict:
     import stocks.mood as mood
+    from stocks.quote import is_valid_trade_row
 
     with _quiet():
         data = mood.analyze(**args)
@@ -194,6 +195,14 @@ def _tool_mood(args: dict) -> dict:
     for row in data:
         item = dict(row)
         pools = item.pop("pools", None)
+        if pools and row is data[-1]:
+            # 东财封板资金以元计。只保留最近一期、按代码索引，不把多日四池交给模型。
+            item["seal_amounts"] = {
+                str(stock["代码"]): amount
+                for stock in pools.get("zt", [])
+                if stock.get("代码") and is_valid_trade_row(stock)
+                and (amount := finite_float(stock.get("封板资金"))) is not None and amount >= 0
+            }
         if pools and pools.get("errors"):
             item["errors"] = item.get("errors", []) + pools["errors"]
         payload.append(item)
@@ -334,29 +343,50 @@ def _review_watchlist() -> dict:
     }
 
 
-def _tool_list(_args: dict) -> dict:
+def _index_snapshot() -> dict:
+    """日复盘的指数和成交额共用快照，缺少的指数逐个走原行情接口。"""
     from concurrent.futures import ThreadPoolExecutor
 
     import stocks.market as market
-    import stocks.watch_list as watch_list
 
     indexes = [
         ("000001", "上证指数"),
         ("399001", "深证成指"),
         ("399006", "创业板指"),
     ]
-    errors = []
+    quotes, close = {}, None
+    if review_data.active():
+        try:
+            quotes, close = market.review_index_quotes()
+        except (OSError, ValueError, TypeError, KeyError):
+            # 行情请求或解析失败时，仍可逐个查询指数和保留自选。
+            pass
+        if not close:
+            review_data.mark_stale(_index_snapshot)
 
     def fetch_index(item):
         try:
-            row = shared(market.get_index_current_price, *item)
+            row = quotes.get(item[0]) or shared(market.get_index_current_price, *item)
             return (row, None) if row is not None else (None, f"{item[1]}: 无数据")
         except Exception as e:
             return None, f"{item[1]}: {e}"
 
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        results = list(ex.map(fetch_index, indexes))
+    return {
+        "indexes": [row for row, _ in results if row is not None],
+        "errors": [error for _, error in results if error],
+        "sh_sz_close": close,
+    }
+
+
+def _tool_list(_args: dict) -> dict:
+    import stocks.watch_list as watch_list
+
     with _quiet():
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            index_results = list(ex.map(fetch_index, indexes))
+        snapshot = shared(_index_snapshot)
+        index_rows = snapshot["indexes"]
+        errors = list(snapshot["errors"])
         try:
             if review_data.active():
                 watch = shared(_review_watchlist)
@@ -366,12 +396,6 @@ def _tool_list(_args: dict) -> dict:
         except Exception as e:
             errors.append(f"自选行情: {e}")
             watch = {"watchlist": []}
-    index_rows = []
-    for row, error in index_results:
-        if row is not None:
-            index_rows.append(row)
-        elif error:
-            errors.append(error)
     if not index_rows and not watch["watchlist"] and not watch.get("watch_source"):
         detail = "；".join(errors)
         return _err(f"主要指数与自选行情均获取失败{f'：{detail}' if detail else ''}")
@@ -388,6 +412,7 @@ def _tool_list(_args: dict) -> dict:
             "as_of_dates": source_dates,
             "observed_at": datetime.datetime.now(_TZ).isoformat(timespec="seconds"),
             "indexes": index_rows,
+            **({"sh_sz_close": snapshot["sh_sz_close"]} if review_data.active() else {}),
             **watch,
             "errors": errors,
         }
@@ -429,12 +454,16 @@ def _tool_watch_advice(args: dict) -> dict:
         # 与 hot 共享同一榜单，也让同进程内再次复盘命中 15 名的短缓存。
         kwargs["hot_data"] = call("hot", {"top": 15})["data"]
     with _quiet():
+        if watch is not None:
+            snapshot = shared(_index_snapshot)
+            kwargs["index_rows"] = snapshot["indexes"]
         data = watch_advice.analyze(**kwargs)
     if data is None:
         return _err("自选取证失败")
     if watch is not None:
         data["watch_source"] = watch["watch_source"]
         data["quote_source"] = watch["quote_source"]
+        data.setdefault("errors", []).extend(snapshot["errors"])
     # 空自选也返回 ok，由模型在「自选操作建议」写明缺口
     return _ok(data)
 
@@ -805,7 +834,7 @@ def schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "rank",
-                "description": "个股涨跌两端观察截面（源接口无交易日期；含标签和绝对成交额，不能据此判断放量/缩量或全市场宽度）",
+                "description": "个股涨跌两端观察截面（按逐股 trade_date 核对，成交额为元，不能据此判断放量/缩量或全市场宽度）",
                 "parameters": {
                     "type": "object",
                     "properties": {
