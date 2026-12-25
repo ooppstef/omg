@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -324,7 +325,8 @@ class TestChatHTMLReview(unittest.TestCase):
         body = minimal_body().replace("head</header>", "数据日 2026.12.22 星期二</header>").replace(
             "<h2>themes</h2>", "<p>精锻科技 <b>300473</b>：最高 +7.48%；精锻科技 300258：最高 +2.50%。</p>"
         )
-        with tempfile.TemporaryDirectory() as tmp, patch("stocks.db.base_names", return_value={}):
+        with tempfile.TemporaryDirectory() as tmp, patch("stocks.db.base_names", return_value={}), \
+                patch("stocks.review_charts.collect_charts", return_value={}):
             result = review_html.deliver(
                 body, title="数据日 2026-12-22", data_date=day, output=Path(tmp) / "review.html",
                 desktop=tmp, run_date="2026-12-22", evidence=ai_chat._review_evidence(messages),
@@ -335,8 +337,9 @@ class TestChatHTMLReview(unittest.TestCase):
             self.assertNotIn("数据日 2026-12-22", rendered)
             self.assertNotIn("精锻科技 <b>300473", rendered)
             self.assertNotIn("数据缺口", rendered)
-            self.assertIn("—；精锻科技", rendered)
-            self.assertIn("精锻科技 300258：最高 +2.50%", rendered)
+            text = re.sub(r"<[^>]+>", "", rendered)
+            self.assertIn("—；精锻科技", text)
+            self.assertIn("精锻科技 300258：最高 +2.50%", text)
 
     @patch("stocks.ai.chat._deliver_html_review", return_value="/tmp/review.html")
     @patch("stocks.ai.chat.ask_once", return_value="## 结论\n" + "内容。" * 100)

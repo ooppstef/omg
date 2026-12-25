@@ -18,7 +18,7 @@ from datetime import date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
-from stocks import review_checks
+from stocks import review_checks, review_charts
 
 SECTION_IDS = (
     "conclusion",
@@ -444,6 +444,7 @@ def deliver(
     run_date: str | date | datetime | None = None,
     mode: str = "auto",
     evidence: dict | None = None,
+    charts: bool = True,
 ) -> Path:
     """把 HTML body 或 Markdown 复盘渲染、落盘并归档，返回最终路径。"""
     if mode not in {"auto", "body", "markdown"}:
@@ -458,6 +459,9 @@ def deliver(
         rendered = render_markdown(content, title=title, data_date=target)
     rendered = review_checks.checked_html(
         rendered, target, evidence or {}, report_gap=lambda msg: print(msg, file=sys.stderr)
+    )
+    rendered = review_charts.enhance(
+        rendered, evidence or {}, target, charts=charts
     )
     out = Path(output).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
