@@ -59,6 +59,10 @@ def _data(evidence, name):
     return (evidence.get(name) or {}).get("data") or {}
 
 
+def _name_key(value) -> str:
+    return re.sub(r"\s+", "", normalize("NFKC", str(value)))
+
+
 def add_supplement(evidence, result):
     """合并本轮问财分页和多个龙头池，失败查询不能清掉已取得的证据。"""
     if not isinstance(result, dict) or not result.get("ok"):
@@ -106,7 +110,7 @@ def _stock_facts(evidence, day):
             value = row.get(key)
             if value is None or (key == "name" and value in ("", code)):
                 continue
-            if key in ("name", "market") and key in fact and normalize("NFKC", fact[key]) != normalize("NFKC", value):
+            if key in ("name", "market") and key in fact and _name_key(fact[key]) != _name_key(value):
                 fact["conflict"] = True
                 break
             fact[key] = value

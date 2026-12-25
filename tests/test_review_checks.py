@@ -158,6 +158,13 @@ class TestReviewEvidence(unittest.TestCase):
         text = "<p>三未信安 688489，3 日偏离 +28.1pp，空间仍充足。</p>"
         self.assertIn("空间与3日偏离不符", review_checks.checked_html(text, self.day, {}))
 
+    def test_name_spacing_difference_is_not_an_identity_conflict(self):
+        self.evidence["leaders"] = {"data": {"leaders": [{
+            "market": "SZ", "code": "000088", "name": "盐田港", "trade_date": self.day.isoformat(),
+        }]}}
+        text = "<p>盐 田 港 000088 今日 +5.02%。</p>"
+        self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+
 
 if __name__ == "__main__":
     unittest.main()
