@@ -3,41 +3,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+const { Element } = require("./dom");
 
 const source = fs.readFileSync(path.join(__dirname, "../stocks/ths_web_assets/app.js"), "utf8");
-
-class Element {
-  constructor() {
-    this.classList = { toggle() {} };
-    this.children = [];
-    this.style = {};
-    this.selectors = new Map();
-    this.events = {};
-    this.dataset = {};
-    this.value = "";
-    this.disabled = false;
-    this.textContent = "";
-  }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; }
-  setAttribute() {}
-  removeAttribute() {}
-  remove() {}
-  close() { this.open = false; }
-  showModal() { this.open = true; }
-  addEventListener(type, callback) { this.events[type] = callback; }
-  querySelector(selector) {
-    if (!this.selectors.has(selector)) this.selectors.set(selector, new Element());
-    return this.selectors.get(selector);
-  }
-  querySelectorAll(selector) {
-    return this.children.flatMap((child) => [
-      ...(selector === `.${child.className}` ? [child] : []),
-      ...child.querySelectorAll(selector),
-    ]);
-  }
-  fire(type) { return (this.events[type] || this["on" + type])({ preventDefault() {} }); }
-}
 
 const ready = { configured: true, cache_stale: false, auth_mode: "password" };
 const cloud = { id: "cloud", ths_id: "0_1", name: "云端", readonly: false, symbols: ["600519.SH"] };

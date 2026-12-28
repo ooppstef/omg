@@ -207,9 +207,10 @@
     align-items: center;
     justify-content: flex-start;
     gap: 18px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 17px;
   }
   .masthead-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 18px; }
-  .masthead-top { border-bottom: 1px solid var(--line); padding-bottom: 17px; }
   .kicker {
     display: inline-flex;
     align-items: center;
@@ -610,12 +611,12 @@
   .pool-item { border-top: 1px solid var(--line); padding-top: 9px; }
   .pool-item:first-child { border-top: 0; padding-top: 0; }
   .pool-item > b { display: block; font-size: 14px; color: var(--ink); margin-bottom: 2px; }
-  .pool-item p { margin: 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.65; }
+  .pool-item p,
+  .theme-side .card .pool-item p { margin: 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.65; }
   .pool-item .mini-metrics { margin-top: 5px; }
   .pool-item .tags { margin-top: 7px; }
   .theme-side .card > .tags { margin-top: 12px; }
   .tag .stock-ref { color: var(--ink-2); }
-  .theme-side .card .pool-item p { margin: 0; font-size: 13.5px; color: var(--ink-2); line-height: 1.65; }
   .panel-grid .theme-note + .theme-note { margin-top: 12px; }
   .theme-side { display: grid; gap: 20px; align-content: start; }
   .theme-side .card p:last-child { margin-bottom: 0; }
@@ -1211,24 +1212,19 @@
   .stock-chart-canvas .amount-bar.up { fill: var(--up); }
   .stock-chart-canvas .amount-bar.down { fill: var(--down); }
   .stock-chart-canvas .amount-bar.flat { fill: var(--muted); }
-  .stock-chart-canvas .ma5 { color: var(--chart-ma5); }
-  .stock-chart-canvas .ma10 { color: var(--chart-ma10); }
-  .stock-chart-canvas .ma20 { color: var(--chart-ma20); }
-  .stock-chart-canvas .ma60 { color: var(--chart-ma60); }
   .stock-chart-cursor { position: absolute; top: 0; bottom: 0; width: 0; border-left: 1px dashed var(--muted); opacity: .6; pointer-events: none; }
   .stock-chart-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 8px; font: 12px/1.5 var(--mono); }
-  .stock-chart-legend .ma5 { color: var(--chart-ma5); }
-  .stock-chart-legend .ma10 { color: var(--chart-ma10); }
-  .stock-chart-legend .ma20 { color: var(--chart-ma20); }
-  .stock-chart-legend .ma60 { color: var(--chart-ma60); }
-  .stock-intraday-layout { display: grid; grid-template-columns: minmax(0, 1fr) 54px; column-gap: 8px; align-items: stretch; }
-  .stock-daily-layout {
+  :is(.stock-chart-canvas, .stock-chart-legend) .ma5 { color: var(--chart-ma5); }
+  :is(.stock-chart-canvas, .stock-chart-legend) .ma10 { color: var(--chart-ma10); }
+  :is(.stock-chart-canvas, .stock-chart-legend) .ma20 { color: var(--chart-ma20); }
+  :is(.stock-chart-canvas, .stock-chart-legend) .ma60 { color: var(--chart-ma60); }
+  .stock-intraday-layout, .stock-daily-layout {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 54px;
-    grid-template-rows: 180px 52px;
-    gap: 14px 8px;
+    column-gap: 8px;
     align-items: stretch;
   }
+  .stock-daily-layout { grid-template-rows: 180px 52px; row-gap: 14px; }
   .stock-daily-layout .stock-chart-canvas { grid-column: 1; grid-row: 1 / span 2; }
   .stock-daily-layout .stock-chart-canvas svg { height: 100%; }
   .stock-price-scale, .stock-amount-scale, .stock-intraday-scale {
@@ -1255,8 +1251,8 @@
   @media (max-width: 760px) {
     #stock-chart-dialog { padding: 14px; }
     .stock-chart-view { padding: 9px; }
-    .stock-daily-layout { grid-template-columns: minmax(0, 1fr) 42px; grid-template-rows: 150px 44px; }
-    .stock-intraday-layout { grid-template-columns: minmax(0, 1fr) 42px; }
+    .stock-intraday-layout, .stock-daily-layout { grid-template-columns: minmax(0, 1fr) 42px; }
+    .stock-daily-layout { grid-template-rows: 150px 44px; }
     .stock-chart-legend { gap: 3px 9px; font-size: 11px; }
   }
 </style>
@@ -1477,10 +1473,14 @@
   const priceDigits = code => /^(1|5)/.test(code || "") ? 3 : 2;
 
   let dialog;
-  function chartData() {
+  function chartData(key) {
     const node = document.getElementById("stock-chart-data");
-    if (!node) return {};
-    try { return JSON.parse(node.textContent || "{}") || {}; } catch { return {}; }
+    if (!node) return;
+    try {
+      return JSON.parse(node.textContent)[key];
+    } catch {
+      return;
+    }
   }
 
   function ensureDialog() {
@@ -1528,10 +1528,10 @@
     addMeta("最新", fmt(last, digits));
     if (pct != null) addMeta("涨跌", signed(pct) + "%", tone(pct));
     const w = 600, h = 220;
-    const values = previous != null
+    const usePct = previous != null;
+    const values = usePct
       ? points.map(([minute, price]) => [minute, (price - previous) / previous * 100])
       : points;
-    const usePct = previous != null;
     let min, max;
     if (usePct) {
       const maxAbs = Math.max(.5, ...values.map(point => Math.abs(point[1])));
@@ -1565,20 +1565,9 @@
       '<polyline points="' + line + '" stroke="currentColor" stroke-width="1.6"/>' +
       '<circle cx="' + x(lastMinute) + '" cy="' + y(lastValue) + '" r="2.6" fill="currentColor"/></svg>';
     const scale = el("div", "stock-intraday-scale");
-    if (usePct) {
-      scale.append(
-        el("span", "", "+" + fmt(max, 1) + "%"),
-        el("span", "", "+" + fmt(max / 2, 1) + "%"),
-        el("span", "", "0%"),
-        el("span", "", "-" + fmt(max / 2, 1) + "%"),
-        el("span", "", "-" + fmt(max, 1) + "%")
-      );
-    } else {
-      scale.append(
-        el("span", "", fmt(max, digits)),
-        el("span", "", fmt((max + min) / 2, digits)),
-        el("span", "", fmt(min, digits))
-      );
+    for (const value of ticks) {
+      const label = usePct ? (value === 0 ? "0%" : signed(value, 1) + "%") : fmt(value, digits);
+      scale.append(el("span", "", label));
     }
     const layout = el("div", "stock-intraday-layout");
     layout.append(canvas, scale);
@@ -1607,7 +1596,8 @@
     const width = Math.min(step * .68, 11);
     const x = i => (i + .5) * step;
     const y = value => (top - value) / span * priceH;
-    const maxAmount = Math.max(1, ...bars.map(bar => Number.isFinite(bar.amount) ? bar.amount : 0));
+    const amounts = bars.map(bar => bar.amount).filter(Number.isFinite);
+    const maxAmount = amounts.length ? Math.max(...amounts) : null;
     const amountTop = priceH + gap;
     let svg = "";
     for (let i = 0; i <= 4; i++) {
@@ -1685,14 +1675,15 @@
     latest();
   }
 
-  function openStockChart(code, symbol, fallbackName) {
+  function openStockChart(link) {
     const box = ensureDialog();
-    const data = chartData()[code];
+    const { code, symbol, chartKey } = link.dataset;
+    const data = chartData(chartKey || code);
     const title = box.querySelector("#stock-chart-title");
     const codeLabel = box.querySelector("#stock-chart-code");
     const view = box.querySelector(".stock-chart-view");
     const tabs = Array.from(box.querySelectorAll("[data-chart-mode]"));
-    const name = (data && data.name) || fallbackName || code;
+    const name = (data && data.name) || link.textContent.trim() || code;
     title.textContent = name;
     codeLabel.textContent = (data && data.symbol) || symbol || code;
     const hasIntraday = !!(data && data.intraday && data.intraday.points && data.intraday.points.length);
@@ -1718,7 +1709,7 @@
     const link = event.target.closest(".stock-ref");
     if (!link) return;
     event.preventDefault();
-    openStockChart(link.dataset.code, link.dataset.symbol, link.textContent.trim());
+    openStockChart(link);
   });
 })();
 </script>

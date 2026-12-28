@@ -10,9 +10,11 @@ from unicodedata import normalize
 
 from stocks import db, review_values
 
-_CODE = re.compile(
-    r"(?<!\d)(?<!\d\.)(\d{6})(?!\d|(?:\.\d+)?\s*(?:[亿万]元?|元|股|手|%)(?![\u4e00-\u9fff]))"
-)
+# 保留上证指数的市场后缀，避免按平安银行的同日行情核对。
+SH_INDEX = "000001.SH"
+SH_INDEX_SYMBOLS = (SH_INDEX, "000001.ZS")
+_INDEX = "|".join(map(re.escape, SH_INDEX_SYMBOLS))
+_CODE = re.compile(rf"(?<!\d)(?<!\d\.)({_INDEX}|\d{{6}})(?!\d|(?:\.\d+)?\s*{review_values.QUANTITY_UNIT})")
 _SEAL_NAME = re.compile(r"([\u4e00-\u9fffA-Za-zＡ-Ｚ*]{2,12}?)\s*(?:收盘|涨停)?(?:封单|封板资金)")
 _AFTER = re.compile(r"\s*[（(\-—:：]?\s*([\u4e00-\u9fffA-Za-zＡ-Ｚ*]{2,12})")
 _BEFORE = re.compile(r"([\u4e00-\u9fffA-Za-zＡ-Ｚ*]{2,12})\s*[（(]?\s*$")
@@ -169,8 +171,8 @@ def _fact_gap(code, text, fact, fragment):
     # 固定卡片和龙头明细有独立的简称栏，不依赖本地表能否反查到写错的名字。
     name = _CARD_NAME.search(fragment) or _LEADER_NAME.search(text)
     if name and fact.get("name"):
-        expected = normalize("NFKC", fact["name"].strip())
-        mentioned = normalize("NFKC", html.unescape(name[1]).strip())
+        expected = _name_key(fact["name"])
+        mentioned = _name_key(html.unescape(name[1]))
         if not mentioned.endswith(expected):
             return "简称与代码不符"
     market = re.search(rf"{code}\.(SH|SZ|BJ)\b", text, re.I)

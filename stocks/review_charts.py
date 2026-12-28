@@ -1,7 +1,7 @@
 """日复盘 HTML 的个股高亮与分时 / 日 K 数据。
 
 只服务于归档后的静态复盘页：在交付时识别正文提到的股票，把行情快照内嵌进
-HTML，点击个股即可离线查看分时、日 K（MA5/10/20/60）和成交量。
+HTML，点击个股即可离线查看分时、日 K（MA5/10/20/60）和成交额。
 """
 
 from __future__ import annotations
@@ -15,10 +15,11 @@ from html.parser import HTMLParser
 
 import requests
 
-from stocks import db, ths_quotes
+from stocks import db, review_checks, review_values, ths_quotes
 from stocks.util import finite_float
 
-_CODE_RE = re.compile(r"(?<![\d.])(\d{6})(?:\.(SH|SZ|BJ))?(?!\d)(?!\.\d)")
+_CODE_RE = re.compile(r"(?<![\d.])(\d{6})(?:\.(SH|SZ|BJ|ZS))?(?!\d|\.\d)")
+_QUANTITY_AFTER = re.compile(rf"(?:\s|&nbsp;|{review_values.INLINE_TAG})*{review_values.QUANTITY_UNIT}", re.I)
 _SKIP_TAGS = {
     "script", "style", "svg", "button", "a", "textarea", "option",
     "select", "title", "head", "dialog",
@@ -27,6 +28,7 @@ _SKIP_TAGS = {
 _STOP_NAMES = {"机器人", "同花顺", "指南针", "数字人"}
 _TIMEOUT = 2.5
 _DAILY_LENGTH = 180  # 60 根可见 K 线 + MA60 所需的 59 根预热 + 历史报告余量
+_QUOTE_ERRORS = (requests.RequestException, AttributeError, KeyError, TypeError, ValueError, IndexError)
 
 
 def infer_symbol(code: str, market: str | None = None) -> str | None:
@@ -35,29 +37,24 @@ def infer_symbol(code: str, market: str | None = None) -> str | None:
         return None
     if market:
         suffix = str(market).upper()
-        if suffix in {"SH", "SZ", "BJ"}:
-            return f"{code}.{suffix}"
-        if suffix in {"KC", "KCB"}:
-            return f"{code}.SH"
-        if suffix == "CYB":
-            return f"{code}.SZ"
+        if f"{code}.{suffix}" in review_checks.SH_INDEX_SYMBOLS:
+            return review_checks.SH_INDEX
+        if suffix in ths_quotes.STOCK_PREFIXES:
+            return f"{code}.{ths_quotes.STOCK_PREFIXES[suffix].upper()}"
         if suffix in {"SHETF", "SZETF"}:
             return f"{code}.{suffix[:2]}"
-    if code.startswith("6"):
+    if code.startswith(("6", "50", "51", "52", "56", "58")):
         return f"{code}.SH"
-    if code.startswith(("0", "300", "301", "302")):
-        return f"{code}.SZ"
-    if code.startswith(("50", "51", "52", "56", "58")):
-        return f"{code}.SH"
-    if code.startswith(("15", "16", "18")):
+    if code.startswith(("0", "300", "301", "302", "15", "16", "18")):
         return f"{code}.SZ"
     if code.startswith(("43", "83", "87", "88", "92")):
         return f"{code}.BJ"
     return None
 
 
-def _round(value, digits=3):
-    return round(float(value), digits) if value is not None else None
+def _quantity(row, index):
+    value = finite_float(row[index]) if len(row) > index else None
+    return round(value, 2) if value is not None and value >= 0 else None
 
 
 def _parse_daily_chart(rows, data_date=None):
@@ -74,24 +71,20 @@ def _parse_daily_chart(rows, data_date=None):
         if any(p is None or p <= 0 for p in prices):
             return None
         opening, close, high, low = prices
-        volume = finite_float(row[5]) if len(row) > 5 else None
-        if volume is not None and volume < 0:
-            volume = None
-        amount = finite_float(row[6]) if len(row) > 6 else None
-        if amount is not None and amount < 0:
-            amount = None
+        volume = _quantity(row, 5)
+        amount = _quantity(row, 6)
         closes.append(close)
         bar = {
             "date": day,
-            "open": _round(opening),
-            "close": _round(close),
-            "high": _round(high),
-            "low": _round(low),
-            "volume": _round(volume, 2),
-            "amount": _round(amount, 2),
+            "open": round(opening, 3),
+            "close": round(close, 3),
+            "high": round(high, 3),
+            "low": round(low, 3),
+            "volume": volume,
+            "amount": amount,
         }
         for n in (5, 10, 20, 60):
-            bar[f"ma{n}"] = _round(sum(closes[-n:]) / n) if len(closes) >= n else None
+            bar[f"ma{n}"] = round(sum(closes[-n:]) / n, 3) if len(closes) >= n else None
         bars.append(bar)
     if data_date:
         target = str(data_date)[:10]
@@ -142,18 +135,20 @@ def fetch_daily(symbol: str, data_date=None):
     key = ths_quotes._secid(symbol)
     if not key:
         return None
-    code = symbol.partition(".")[0]
-    try:
-        bars = _parse_daily_chart(_akshare_daily_rows(code, data_date), data_date)
-        if bars:
-            return {"bars": bars, "source": "新浪 · 前复权"}
-    except Exception:
-        pass
+    # 个股接口按裸代码推断市场，会把上证指数当成 000001.SZ。
+    if symbol not in review_checks.SH_INDEX_SYMBOLS:
+        code = symbol.partition(".")[0]
+        try:
+            bars = _parse_daily_chart(_akshare_daily_rows(code, data_date), data_date)
+            if bars:
+                return {"bars": bars, "source": "新浪 · 前复权"}
+        except Exception:
+            pass
     try:
         bars = _parse_daily_chart(_sina_daily_rows(key), data_date)
         if bars:
             return {"bars": bars, "source": "新浪 · 日线"}
-    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError, IndexError):
+    except _QUOTE_ERRORS:
         pass
     if key.startswith("bj"):
         return None
@@ -168,7 +163,7 @@ def fetch_daily(symbol: str, data_date=None):
         source = "腾讯 · 前复权" if adjusted else "腾讯 · 不复权"
         bars = _parse_daily_chart(rows, data_date)
         return {"bars": bars, "source": source} if bars else None
-    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError, IndexError):
+    except _QUOTE_ERRORS:
         return None
 
 
@@ -184,13 +179,9 @@ def fetch_intraday(symbol: str):
         series = ths_quotes._parse_intraday(rows)
         if not series:
             return None
-        points = [
-            [minute, _round(price)]
-            for minute, price in series["points"]
-            if finite_float(price) is not None
-        ]
-        return {"date": series["date"], "points": points} if points else None
-    except (requests.RequestException, AttributeError, KeyError, TypeError, ValueError, IndexError):
+        points = [[minute, round(price, 3)] for minute, price in series["points"]]
+        return {"date": series["date"], "points": points}
+    except _QUOTE_ERRORS:
         return None
 
 
@@ -201,8 +192,8 @@ def _previous_close(daily, intraday):
     if intraday and intraday.get("date"):
         day = str(intraday["date"])[:10]
         prior = [bar["close"] for bar in bars if str(bar["date"])[:10] < day]
-        return _round(prior[-1]) if prior else None
-    return _round(bars[-2]["close"]) if len(bars) >= 2 else None
+        return prior[-1] if prior else None
+    return bars[-2]["close"] if len(bars) >= 2 else None
 
 
 def collect_charts(targets: dict[str, dict], data_date=None) -> dict:
@@ -211,41 +202,41 @@ def collect_charts(targets: dict[str, dict], data_date=None) -> dict:
         return {}
     target_day = str(data_date)[:10] if data_date else None
 
-    def job(code, info):
+    def job(key, info):
         symbol = info.get("symbol")
         if not symbol:
-            return code, None
+            return key, None
         daily = fetch_daily(symbol, target_day)
         intraday = fetch_intraday(symbol)
         if target_day and intraday and str(intraday.get("date"))[:10] != target_day:
             intraday = None
+        if not daily and not intraday:
+            return key, None
         payload = {
-            "code": code,
+            "code": key.partition(".")[0],
             "symbol": symbol,
             "name": info.get("name") or "",
         }
-        if daily and daily.get("bars"):
+        if daily:
             payload["daily"] = daily
-        if intraday and intraday.get("points"):
+        if intraday:
             payload["intraday"] = intraday
-        previous = _previous_close(payload.get("daily"), payload.get("intraday"))
+        previous = _previous_close(daily, intraday)
         if previous is not None:
             payload["previous_close"] = previous
-        if "daily" not in payload and "intraday" not in payload:
-            return code, None
-        return code, payload
+        return key, payload
 
     results = {}
-    workers = min(12, max(1, len(targets)))
+    workers = min(12, len(targets))
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(job, code, info) for code, info in targets.items()]
+        futures = [pool.submit(job, key, info) for key, info in targets.items()]
         for future in as_completed(futures):
             try:
-                code, payload = future.result()
+                key, payload = future.result()
             except Exception:
                 continue
             if payload:
-                results[code] = payload
+                results[key] = payload
     return results
 
 
@@ -283,11 +274,11 @@ def _catalog(rendered: str, evidence: dict) -> dict[str, dict]:
         if _is_index_name(name):
             return
         symbol = infer_symbol(code, market)
-        if not symbol:
+        if not symbol or symbol in review_checks.SH_INDEX_SYMBOLS:
             return
-        item = entries.setdefault(code, {"code": code, "symbol": symbol, "name": ""})
+        item = entries.setdefault(code, {"symbol": symbol, "name": ""})
         clean = str(name or "").strip()
-        if clean and len(clean) >= 2 and not item["name"]:
+        if len(clean) >= 2 and not item["name"]:
             item["name"] = clean
         if market and not item.get("_market_fixed"):
             item["symbol"] = symbol
@@ -320,7 +311,6 @@ def _catalog(rendered: str, evidence: dict) -> dict[str, dict]:
 class _TextScanner(HTMLParser):
     def __init__(self, source: str):
         super().__init__(convert_charrefs=False)
-        self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
         self.segments: list[tuple[int, int, str]] = []
         self.skip: list[str] = []
@@ -350,67 +340,74 @@ class _TextScanner(HTMLParser):
 def _name_map(entries: dict[str, dict]) -> dict[str, str | None]:
     mapping: dict[str, str | None] = {}
     for code, item in entries.items():
-        name = (item.get("name") or "").strip()
-        if len(name) < 2 or name in _STOP_NAMES:
+        name = item["name"]
+        if not name or name == code or name in _STOP_NAMES:
             continue
-        if name in mapping and mapping[name] != code:
-            mapping[name] = None
-        else:
-            mapping[name] = code
+        mapping[name] = None if name in mapping else code
     return mapping
 
 
-def _plan_links(segments, entries, name_to_code):
+def _plan_links(rendered, entries):
+    scanner = _TextScanner(rendered)
+    scanner.feed(rendered)
+    scanner.close()
+    name_to_code = _name_map(entries)
     names = sorted((name for name, code in name_to_code.items() if code), key=len, reverse=True)
     name_re = re.compile("|".join(re.escape(name) for name in names)) if names else None
     plans = []
-    mentioned: dict[str, dict] = {}
-    for start, end, text in segments:
+    markets: dict[str, str | None] = {}
+
+    def add(spans, match, code, market=None):
+        symbol = infer_symbol(code, market) or entries.get(code, {}).get("symbol")
+        if not symbol:
+            return
+        key = symbol if symbol == review_checks.SH_INDEX else code
+        spans.append((*match.span(), key, symbol))
+        # 图表按首次明确标注的交易所取数，简称和裸代码不覆盖它。
+        markets[key] = markets.get(key) or market
+
+    for start, end, text in scanner.segments:
         spans = []
         for match in _CODE_RE.finditer(text):
-            code, market = match.group(1), match.group(2)
-            item = entries.get(code)
-            symbol = (item or {}).get("symbol") or infer_symbol(code, market)
-            if not symbol:
+            code, market = match.groups()
+            if not market and _QUANTITY_AFTER.match(rendered, start + match.end()):
                 continue
-            spans.append((match.start(), match.end(), code, market))
-            info = mentioned.setdefault(
-                code, {"name": (item or {}).get("name") or "", "market": None}
-            )
-            if market and not info["market"]:
-                info["market"] = market
+            add(spans, match, code, market)
         if name_re:
             for match in name_re.finditer(text):
                 s, e = match.span()
                 if any(s < ce and e > cs for cs, ce, _, _ in spans):
                     continue
-                code = name_to_code.get(match.group(0))
-                if not code:
-                    continue
-                spans.append((s, e, code, None))
-                mentioned.setdefault(
-                    code, {"name": match.group(0), "market": None}
-                )
+                add(spans, match, name_to_code[match[0]])
         if spans:
             spans.sort()
             plans.append((start, end, text, spans))
-    return plans, mentioned
+    targets = {}
+    for key, market in markets.items():
+        if key == review_checks.SH_INDEX:
+            targets[key] = {"symbol": key, "name": "上证指数"}
+            continue
+        item = entries.get(key, {})
+        symbol = infer_symbol(key, market) if market else item.get("symbol") or infer_symbol(key)
+        targets[key] = {"symbol": symbol, "name": item.get("name", "")}
+    return plans, targets
 
 
-def _apply_links(source: str, plans, entries) -> str:
+def _apply_links(source: str, plans, targets) -> str:
     parts = []
     cursor = 0
     for start, end, text, spans in plans:
         parts.append(source[cursor:start])
         pos = 0
-        for s, e, code, market in spans:
+        for s, e, key, symbol in spans:
             parts.append(text[pos:s])
-            item = entries.get(code) or {}
-            symbol = infer_symbol(code, market) or item.get("symbol") or ""
-            name = item.get("name") or text[s:e] or code
+            item = targets[key]
+            code = key.partition(".")[0]
+            chart_key = f' data-chart-key="{key}"' if key != code else ""
+            name = item["name"] or text[s:e]
             title = html_lib.escape(f"查看 {name} 分时 / 日 K", quote=True)
             parts.append(
-                f'<button type="button" class="stock-ref" data-code="{code}" '
+                f'<button type="button" class="stock-ref"{chart_key} data-code="{code}" '
                 f'data-symbol="{html_lib.escape(symbol, quote=True)}" title="{title}">'
                 f"{text[s:e]}</button>"
             )
@@ -424,9 +421,7 @@ def _apply_links(source: str, plans, entries) -> str:
 def _inject_data(rendered: str, charts: dict) -> str:
     payload = json.dumps(charts, ensure_ascii=False, separators=(",", ":"))
     payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-    script = (
-        f'<script id="stock-chart-data" type="application/json">{payload}</script>\n'
-    )
+    script = f'<script id="stock-chart-data" type="application/json">{payload}</script>\n'
     index = rendered.lower().rfind("</body>")
     if index < 0:
         return rendered + script
@@ -435,30 +430,14 @@ def _inject_data(rendered: str, charts: dict) -> str:
 
 def enhance(rendered: str, evidence: dict | None = None, data_date=None, *, charts: bool = True) -> str:
     entries = _catalog(rendered, evidence or {})
-    scanner = _TextScanner(rendered)
-    scanner.feed(rendered)
-    scanner.close()
-    plans, mentioned = _plan_links(scanner.segments, entries, _name_map(entries))
+    plans, targets = _plan_links(rendered, entries)
     if not plans:
         return rendered
-    linked = _apply_links(rendered, plans, entries)
+    linked = _apply_links(rendered, plans, targets)
     payload = {}
-    if charts and mentioned:
-        targets = {}
-        for code, info in mentioned.items():
-            item = entries.get(code) or {}
-            symbol = (
-                (infer_symbol(code, info.get("market")) if info.get("market") else None)
-                or item.get("symbol")
-                or infer_symbol(code)
-            )
-            if symbol:
-                targets[code] = {
-                    "symbol": symbol,
-                    "name": item.get("name") or info.get("name") or "",
-                }
+    if charts:
         try:
             payload = collect_charts(targets, data_date)
         except Exception:
-            payload = {}
+            pass
     return _inject_data(linked, payload)

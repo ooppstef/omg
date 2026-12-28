@@ -89,7 +89,9 @@ def add_seals(facts, mood, rows, day):
 STOCK_FIELD = re.compile(
     r"\{\{(seal_amount|amount|main_inflow):([^{}]*)\}\}(?:\s*(?:[亿万]元?|元)(?![\u4e00-\u9fff]))?"
 )
-_INLINE = r"(?:\s|</?(?:span|b|strong|a|em)\b[^>]*>)*"
+INLINE_TAG = r"</?(?:span|b|strong|a|em)\b[^>]*>"
+_INLINE = rf"(?:\s|{INLINE_TAG})*"
+QUANTITY_UNIT = r"(?:[亿万]?[元股手]|[亿万]|%)(?=以[上下]|[^\u4e00-\u9fff]|$)"
 _VALUE = r"(?P<number>[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
 _MONEY = _VALUE + r"(?P<unit>万亿|亿|万|元)元?(?!\s*[股手])"
 _MARKET = re.compile(r"沪深两市全天成交额" + _INLINE + _MONEY)

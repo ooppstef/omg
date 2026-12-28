@@ -159,11 +159,23 @@ class TestReviewEvidence(unittest.TestCase):
         self.assertIn("空间与3日偏离不符", review_checks.checked_html(text, self.day, {}))
 
     def test_name_spacing_difference_is_not_an_identity_conflict(self):
-        self.evidence["leaders"] = {"data": {"leaders": [{
-            "market": "SZ", "code": "000088", "name": "盐田港", "trade_date": self.day.isoformat(),
-        }]}}
+        row = {"market": "SZ", "code": "000088", "name": "盐田港", "trade_date": self.day.isoformat()}
+        self.evidence["strength"]["data"]["stocks"].append(dict(row, name="盐　田 港", change_pct=5.02))
+        self.evidence["leaders"] = {"data": {"leaders": [row]}}
         text = "<p>盐 田 港 000088 今日 +5.02%。</p>"
         self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        row["name"] = "盐田港口"
+        self.assertIn("证券身份不一致", review_checks.checked_html(text, self.day, self.evidence))
+
+    def test_card_name_ignores_spacing_but_still_rejects_a_different_stock(self):
+        for quoted, displayed in (("盐田港", "盐&nbsp;田 港"), ("盐　田 港", "盐田港")):
+            with self.subTest(quoted=quoted):
+                self.stock.update(code="000088", market="SZ", name=quoted)
+                card = (f'<article class="stock-card"><h3>{displayed}</h3>'
+                        '<span class="code">000088</span></article>')
+                self.assertEqual(review_checks.checked_html(card, self.day, self.evidence), card)
+                wrong = card.replace(displayed, "盐 田 股份")
+                self.assertIn("简称与代码不符", review_checks.checked_html(wrong, self.day, self.evidence))
 
 
 if __name__ == "__main__":

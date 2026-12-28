@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import re
@@ -5,9 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from scripts import render_daily_review
 from stocks import review_checks, review_html
 from stocks.ai import chat as ai_chat
 
@@ -183,6 +186,31 @@ class TestReviewHTML(unittest.TestCase):
                 review_html.should_deliver("## 结论\n" + "很长的复盘内容。" * 40)
             )
 
+    def test_index_and_bank_remain_distinct_through_validation_and_chart_collection(self):
+        day = "2026-12-25"
+        bank = {"code": "000001", "market": "SZ", "name": "平安银行", "as_of": day, "change_percent": 2}
+        evidence = {"list": {"data": {"as_of": day, "watchlist": [bank]}}}
+        body = minimal_body().replace("<h2>market</h2>", (
+            "<p>上证指数 000001.SH 今日 +1.00%，平安银行 000001.SZ 今日 +2.00%。</p>"
+            "<p>000001.ZS</p>"
+        ))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("stocks.db.base_names", return_value={}),
+            patch("stocks.review_charts.fetch_intraday", return_value=None),
+            patch("stocks.review_charts.fetch_daily", return_value={"bars": [{"date": day, "close": 10}]}),
+        ):
+            path = review_html.deliver(body, title="复盘", data_date=day, output=Path(tmp) / "report.html",
+                                       archive_file=False, evidence=evidence)
+            page = path.read_text(encoding="utf-8")
+        self.assertIn(">000001.SH</button> 今日 +1.00%", page)
+        self.assertIn('title="查看 上证指数 分时 / 日 K">000001.ZS</button>', page)
+        self.assertIn(">000001.SZ</button> 今日 +2.00%", page)
+        charts = json.loads(re.search(r'<script id="stock-chart-data" type="application/json">(.*?)</script>', page)[1])
+        self.assertEqual({(v["code"], v["symbol"], v["name"]) for v in charts.values()}, {
+            ("000001", "000001.SH", "上证指数"), ("000001", "000001.SZ", "平安银行"),
+        })
+
     def test_render_cli_reads_daily_market_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -233,25 +261,30 @@ class TestReviewHTML(unittest.TestCase):
             self.assertTrue(output.is_file())
             self.assertIn('id="conclusion"', output.read_text(encoding="utf-8"))
 
-    def test_cli_merges_supplements_and_checks_both_html_and_markdown(self):
+    @patch("stocks.db.base_names", return_value={})
+    @patch("stocks.review_charts.collect_charts", return_value={})
+    def test_cli_merges_supplements_and_checks_both_html_and_markdown(self, collect, _names):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             output = root / "out.html"
             first = root / "market.json"
             first.write_text(json.dumps({"mood": {"data": [{"trade_date": "2026-12-24"}]}}))
-            cmd = [sys.executable, "scripts/render_daily_review.py", "-", "--evidence", str(first),
-                   "--no-archive", "--output", str(output)]
+            args = ["-", "--evidence", str(first), "--no-archive", "--output", str(output)]
             for code, value in (("000700", "6.86581467E7"), ("600579", "3486717.0")):
                 extra = root / f"{code}.json"
                 data = {"ok": True, "data": {"rows": [{"code": code, "涨停封单额[20261224]": value}]}}
                 extra.write_text(json.dumps({"wencai_zt": data} if code == "000700" else data))
-                cmd.extend(["--supplement", str(extra)])
+                args.extend(["--supplement", str(extra)])
             for content in (
                 "## 自选\n- 000700 封单 6.87 亿\n- 600579 封单 {{seal_amount:600579}}",
                 minimal_body().replace("<h2>watch</h2>", "<p>000700 封单 6.87 亿</p><p>600579 封单 {{seal_amount:600579}}</p>"),
             ):
-                result = subprocess.run(cmd, input=content, capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stderr)
+                collect.reset_mock()
+                with patch("sys.stdin", io.StringIO(content)), redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(render_daily_review.main(args), 0)
+                self.assertEqual(stdout.getvalue().strip(), str(output))
+                collect.assert_called_once()
+                self.assertEqual(set(collect.call_args.args[0]), {"000700", "600579"})
                 page = output.read_text(encoding="utf-8")
                 self.assertIn("6,866 万元", page)
                 self.assertIn("349 万元", page)
@@ -325,11 +358,10 @@ class TestChatHTMLReview(unittest.TestCase):
         body = minimal_body().replace("head</header>", "数据日 2026.12.22 星期二</header>").replace(
             "<h2>themes</h2>", "<p>精锻科技 <b>300473</b>：最高 +7.48%；精锻科技 300258：最高 +2.50%。</p>"
         )
-        with tempfile.TemporaryDirectory() as tmp, patch("stocks.db.base_names", return_value={}), \
-                patch("stocks.review_charts.collect_charts", return_value={}):
+        with tempfile.TemporaryDirectory() as tmp, patch("stocks.db.base_names", return_value={}):
             result = review_html.deliver(
                 body, title="数据日 2026-12-22", data_date=day, output=Path(tmp) / "review.html",
-                desktop=tmp, run_date="2026-12-22", evidence=ai_chat._review_evidence(messages),
+                desktop=tmp, run_date="2026-12-22", evidence=ai_chat._review_evidence(messages), charts=False,
             )
             rendered = result.read_text(encoding="utf-8")
             self.assertEqual(result.name, "2026_12_21_复盘.html")
