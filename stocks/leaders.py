@@ -1,4 +1,4 @@
-"""前期强势龙头的当日分时体检：S 点 / 退潮前置信号。
+"""前期强势龙头的日线近似走弱体检：日线回落信号（非分时）。
 
 收盘宽度（板块 breadth、涨停数）是滞后指标；龙头“当涨不涨、冲高回落、
 触板开板”往往更早出现。本模块用问财取近 10 日涨幅前 N 的题材龙头，
@@ -39,6 +39,11 @@ MAX_TOP = 20
 
 FADE_PP = 4.0
 LEADER_RET10_MIN = 30.0
+
+STAGE_CONFIRM = "龙头走弱确认（日线近似）"
+STAGE_WARN = "龙头走弱预警（日线近似）"
+STAGE_NONE = "未触发"
+STAGE_GAP = "数据缺口"
 
 _TZ = ZoneInfo("Asia/Shanghai")
 
@@ -85,7 +90,7 @@ def build_item(
     *,
     expected_date: Optional[str] = None,
 ) -> dict[str, Any]:
-    """把一只龙头的最新两根日线转成分时体检项；数据不足返回空 dict。"""
+    """把一只龙头的最新两根日线转成日线近似体检项；数据不足返回空 dict。"""
     if frame is None or len(frame) < 2:
         return {}
     last = frame.iloc[-1]
@@ -158,7 +163,7 @@ def summarize(
     planned: Optional[int] = None,
     missing: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """汇总 S 点分时信号；items 保留问财原始名次，缺失不缩小判定分母。"""
+    """汇总日线近似龙头走弱信号；items 保留问财原始名次，缺失不缩小判定分母。"""
     items = list(items or [])
     missing = list(missing or [])
     n = len(items)
@@ -172,11 +177,11 @@ def summarize(
             "coverage": 0.0,
             "missing": missing,
             "score": None,
-            "stage": "数据缺口",
+            "stage": STAGE_GAP,
             "top_leader": None,
             "top_leader_available": False,
             "top_leader_fail": False,
-            "reasons": ["无可用龙头分时数据"],
+            "reasons": ["无可用龙头日线数据"],
         }
 
     n_down = sum(1 for item in items if (finite_float(item.get("close_gain")) or 0.0) < 0)
@@ -201,11 +206,11 @@ def summarize(
     )
 
     if top_break and broad_fade:
-        stage = "S点确认（分时）"
+        stage = STAGE_CONFIRM
     elif top_break or broad_fade or score >= 40:
-        stage = "S点预警"
+        stage = STAGE_WARN
     else:
-        stage = "未触发"
+        stage = STAGE_NONE
 
     reasons: list[str] = []
     if top is not None:
@@ -260,7 +265,7 @@ def _fmt_pct(value: Optional[float]) -> str:
 
 
 def analyze(theme: str = DEFAULT_THEME, top: int = DEFAULT_TOP) -> dict[str, Any]:
-    """取题材近 10 日龙头，逐只体检当日分时；返回描述性 S 点标签。"""
+    """取题材近 10 日龙头，逐只体检当日日线；返回描述性日线近似走弱标签。"""
     import stocks.wencai as wencai
 
     theme = (theme or DEFAULT_THEME).strip()[:20] or DEFAULT_THEME
@@ -343,10 +348,11 @@ def analyze(theme: str = DEFAULT_THEME, top: int = DEFAULT_TOP) -> dict[str, Any
         "missing": missing,
         "leaders": items,
         "summary": summary,
+        "data_granularity": "daily_ohlc",
         "errors": errors,
         "notes": [
             "龙头 = 近 10 日涨幅前 N 的题材股，由问财现取；日线来自新浪，非逐笔分时。",
-            "S点只看“龙头当涨不涨/冲高回落/触板开板”，与收盘 breadth 是两套口径；收盘宽度高不能否定分时负反馈。",
+            "走弱信号只看“龙头当涨不涨/冲高回落/触板开板”，为日线近似，不是分时确认；与收盘 breadth 是两套口径，收盘宽度高不能否定日线负反馈。",
             "score / stage 为规则标签，不是概率或交易建议；触板与开板由日线推算，opened_limit_approx=True，阈值按 10/20/30cm 近似。",
             "缺失按问财原始名次记录；原第一名缺失时不提升第二名，扩散失败率仍按计划人数计算。",
         ],

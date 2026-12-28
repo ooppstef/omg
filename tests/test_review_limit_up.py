@@ -77,7 +77,7 @@ class TestLimitUpReview(unittest.TestCase):
         self.assertIn('判断<div id="limit-up">', page)
         self.assertEqual(review_html._SECTION_RE.findall(page), list(review_html.SECTION_IDS))
         panel = limit_up_panel(page)
-        for expected in ("传动&lt;测试&gt;", 'data-symbol="301655.SZ"', "13:18:36", "开板 5 次",
+        for expected in ("沪深非 ST、非新股样本", "传动&lt;测试&gt;", 'data-symbol="301655.SZ"', "13:18:36", "开板 5 次",
                          "换手 6.25%", "封单 2,800 万元", "成交额 1.50 亿元", "降低关注"):
             self.assertIn(expected, panel)
         for wrong in ("旧线索", "不同市场", "不同证券", "{{"):

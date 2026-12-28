@@ -27,12 +27,18 @@ STATES = (
 )
 
 # 指数代码（adata.get_market_index）
-INDEX_META = (
+STYLE_INDEX_META = (
     ("hs300", "000300", "沪深300"),
     ("zz1000", "000852", "中证1000"),
     ("kc50", "000688", "科创50"),
     ("dividend", "000015", "红利指数"),
 )
+SPACE_INDEX_META = (
+    ("sh", "000001", "上证综指"),
+    ("sz", "399001", "深证成指"),
+    ("cyb", "399102", "创业板综"),
+)
+INDEX_META = STYLE_INDEX_META + SPACE_INDEX_META
 
 DEFAULT_DAYS = 8
 LOOKBACK_CALENDAR = 120
@@ -56,7 +62,7 @@ def period_return(series: pd.Series, n: int) -> Optional[float]:
 
 
 def compute_style_features(closes: dict[str, pd.Series]) -> dict[str, Any]:
-    needed = ("hs300", "zz1000", "kc50", "dividend")
+    needed = tuple(key for key, _, _ in STYLE_INDEX_META)
     if any(k not in closes or closes[k] is None or closes[k].empty for k in needed):
         return {"ok": False}
 
@@ -347,7 +353,7 @@ def analyze(days: Optional[int] = None) -> dict[str, Any]:
     n = days if days is not None else env_int("OMG_STYLE_DAYS", DEFAULT_DAYS)
     print("获取风格指数（adata）...")
     closes = shared(fetch_style_closes)
-    for key, code, name in INDEX_META:
+    for key, code, name in STYLE_INDEX_META:
         series = closes.get(key)
         status = f"{len(series)}日" if series is not None and not series.empty else "失败"
         print(f"  {name}({code}): {status}")

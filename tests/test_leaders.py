@@ -105,7 +105,7 @@ class TestLeaderSummary(unittest.TestCase):
         result = summarize([item], theme="机器人", session="收盘")
         self.assertFalse(result["top_leader_available"])
         self.assertIn("龙头失败=缺测", " ".join(result["reasons"]))
-        self.assertNotEqual(result["stage"], "S点确认（分时）")
+        self.assertNotEqual(result["stage"], "龙头走弱确认（日线近似）")
 
     def test_s_point_confirmed_by_leader_and_breadth(self):
         items = [
@@ -121,7 +121,7 @@ class TestLeaderSummary(unittest.TestCase):
             _item("003021", 54.6, 10.0, 5.3),
         ]
         summary = summarize(items, theme="机器人", session="收盘")
-        self.assertEqual(summary["stage"], "S点确认（分时）")
+        self.assertEqual(summary["stage"], "龙头走弱确认（日线近似）")
         self.assertTrue(summary["top_leader_fail"])
         self.assertTrue(summary["broad_fade"])
         self.assertEqual(summary["n_fade"], 9)
@@ -144,7 +144,7 @@ class TestLeaderSummary(unittest.TestCase):
         summary = summarize(items, theme="机器人", session="收盘")
         self.assertFalse(summary["top_leader_fail"])
         self.assertTrue(summary["broad_fade"])
-        self.assertEqual(summary["stage"], "S点预警")
+        self.assertEqual(summary["stage"], "龙头走弱预警（日线近似）")
 
     def test_missing_original_top_cannot_be_promoted_or_confirmed(self):
         items = []
@@ -167,7 +167,7 @@ class TestLeaderSummary(unittest.TestCase):
         self.assertIn("龙头失败=缺测", " ".join(summary["reasons"]))
         self.assertFalse(summary["top_leader_fail"])
         self.assertTrue(summary["broad_fade"])
-        self.assertEqual(summary["stage"], "S点预警")
+        self.assertEqual(summary["stage"], "龙头走弱预警（日线近似）")
         self.assertAlmostEqual(summary["score"], 100.0 * (0.4 * 0.9 + 0.3 * 0.9 + 0.2 * 0.0))
 
     def test_failure_ratios_use_planned_denominator(self):
@@ -265,8 +265,9 @@ class TestLeaderAnalyze(unittest.TestCase):
         self.assertEqual(result["missing"][0]["rank"], 1)
         self.assertEqual(result["missing"][0]["code"], "301313")
         self.assertEqual(result["leaders"][0]["rank"], 2)
+        self.assertEqual(result["data_granularity"], "daily_ohlc")
         self.assertIsNone(result["summary"]["top_leader"])
-        self.assertNotEqual(result["summary"]["stage"], "S点确认（分时）")
+        self.assertNotEqual(result["summary"]["stage"], "龙头走弱确认（日线近似）")
 
 
 if __name__ == "__main__":

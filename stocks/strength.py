@@ -28,29 +28,29 @@
 
 判断层（强不等于还能买）
 - `themes[].s_risk` / `fade_signals`：主题线是否已现退潮迹象（阶段回落 + 当日转跌 +
-  强势成员承接转弱），即「昨天可能已经是 S 点」的风险；只报迹象，不预测后续。
-- `stocks[].space`：剩余空间（异动口径近似 + 涨停池连板高度）。偏离异动阈值越近、
-  连板越高，越容易被迫「绕异动」——强势归强势，但可能已经没有 b 点。
+  强势成员承接转弱），即「昨天可能已经走弱」的风险；只报迹象，不预测后续。
+- `stocks[].space` 按板块参考指数估算 3 日、10 日涨幅差，结合涨停池连板高度描述剩余空间。
+  这项估算未纳入换手率、同向异动等因素，不能据此判定监管结果。
 - `stocks[].pullback`：回落性质（缩量回踩 / 放量调整 / 技术面走坏），**只看技术面结构**。
   逻辑面（基本面 / 消息面 / 催化）本地没有任何数据，必须用**最新**外部信息临时核实——
-  会过期的资料不如不用；核实前不得把「回调」当低吸理由（无硬逻辑的强势股回调多为 A 杀）。
-- `stocks[].action`：低吸 / 追高 / 不参与 / 待核实，由 regime（大环境）× stage（加速/回落）×
-  空间 × 所在主题线 s_risk × 回落性质 规则映射而来；`低吸` = 等回踩确认后介入
-  （不代表当前正在回调）；技术指标缺失且个股下跌时不按低吸处理，先标 `待核实`。
-  纯描述性规则、非投资建议、不给点位，须连同依据数字一起引用。
+  会过期的资料不如不用；核实前不得把「回调」当关注理由（无硬逻辑的强势股回调多为 A 杀）。
+- `stocks[].stance`：观察 / 谨慎 / 回避 / 待核实，由 regime（大环境）× stage（加速/回落）×
+  空间 × 所在主题线 s_risk × 回落性质 规则映射而来；只是描述性规则标签，不是买卖建议、不给点位，
+  须连同依据数字一起引用。默认 `观察` 不等于买入，逻辑面仍须外部最新核实。
 
 底部启动（与「近期强势」互补）
 - `bottom`：位置还低（5/10/60 日涨幅在阈值内）+ 当日/3 日转强 + 放量的票；字段形状与 `stocks` 相同
-  （含 space / action / pullback / launch），用于回答「已走强的票没 b 点了，刚离底的是谁」。
+  （含 space / stance / pullback / launch），用于观察近期才开始走强的股票。
 - 「启动」= `launch` 标志表的加权命中：量能（量能突变 rv20≥2、短周期放量 rel_vol≥1.5、MFI≥60）、
-  资金（主力净流入>0 且占比≥3%）、形态（收盘高于/等于 MA20 且 0～12%、贴近/站上 MA60、收在日内高位、
+  资金（东财大单净额代理>0 且占比≥3%）、形态（收盘高于/等于 MA20 且 0～12%、贴近/站上 MA60、收在日内高位、
   MACD 柱翻红、均线粘合 ≤3%）各 2 分，价格（大阳 ≥5%）与方向（+DI > −DI）各 1 分（满分 20）；
   它是主排序键，`score`（量价分位）只作粗排与同分次序。
 
 已知口径限制
 - 主题成员表取的是「按 5 日涨幅排序的板块首页（≤100 只）」，因此成员统计是**强势成员口径**：
   `strong_member_up_ratio` 不等于板块宽度，板块真实宽度看板块自身的 `breadth`。
-- 未能覆盖的候选票不参与个股排名；技术面缺失时该票仍按多周期涨幅 + 量比排名，但会标注缺口。
+- 东财量比参与候选初筛。技术面缺失时，强势榜只按可用涨幅排名并标注缺口。
+- 个股强度中 `rel_vol`（日线当日量/前 5 日均量）与 `vol_ratio`（东财量比，即时口径）分开列示，不再互相填补。
 
 失败与降级
 - 任一阶段失败只记 `errors` 并继续；板块层 / 主题层 / 个股层彼此独立。
@@ -188,11 +188,11 @@ _BREADTH_NARROW_MAX = 0.40
 
 _LEADER_RANK = 3
 
-# 底部启动初筛（与「近期强势」互补：已走强的多在异动口径内，可参与的多是刚离底的）
+# 底部启动初筛，观察多周期涨幅仍低、近期转强的股票。
 _BOTTOM_SCAN_FID = "f127"  # 按 3 日涨幅枚举全市场（启动是几天的事）
 _BOTTOM_SCAN_PAGES = 3  # 每市场 3 页 = 300 行
 _BOTTOM_MIN_CHANGE = 0.0  # 当日必须为正
-_BOTTOM_MIN_VOL_RATIO = 1.5  # 量比下限：要有资金进场（与 launch 的 rel_vol 阈值一致）
+_BOTTOM_MIN_VOL_RATIO = 1.5  # 初筛使用东财即时量比。
 _BOTTOM_MIN_AMOUNT = 5e7  # 成交额下限（流动性）
 _BOTTOM_MIN_TURNOVER = 0.5
 _BOTTOM_MAX_TURNOVER = 20.0  # 换手上限：更高多为高位换手派发
@@ -204,7 +204,7 @@ _BOTTOM_MAX_RET60 = 30.0
 _LAUNCH_RV20 = 2.0  # 当日量 / 20日均量（量能突变）
 _LAUNCH_REL_VOL = 1.5  # 当日量 / 5日均量（短周期放量）
 _LAUNCH_MFI = 60.0  # 资金流（MFI）
-_LAUNCH_MAIN_INFLOW_PCT = 3.0  # 主力净流入占成交额比（资金）
+_LAUNCH_LARGE_ORDER_INFLOW_PCT = 3.0  # 东财大单净额代理占成交额比（资金）
 _LAUNCH_MA20_MAX = 12.0  # 收盘高于/等于 MA20 且偏离 ≤12%（超过说明已走了一段）
 _LAUNCH_MA60_MIN = -3.0  # 贴近/站上 MA60 的下限（长期均线附近＝底部区域）
 _LAUNCH_CLOSE_LOC = 0.7  # 收在日内高位
@@ -216,15 +216,12 @@ _LAUNCH_SHAPE_POINTS = 2.0  # 形态每条标志的分值
 # 主题线「承接转弱」信号的最少强势成员数：3～5 只的小线，1/3 上涨就会假报警
 _FADE_MIN_MEMBERS = 10
 
-# 剩余空间（异动口径，近似）：
-# 「异常波动」= 连续 3 个交易日累计涨跌幅偏离值达阈值（主板 20%、创业板/科创板 30%）；
-# 「严重异常波动」= 连续 10 个交易日累计偏离 ≥ 100%。监管按对应指数（上证综指/创业板指等）
-# 计算并含「同向异动次数」等定性判定；这里统一用沪深300 近似，只作剩余空间的量级提示。
+# 剩余空间的内部阈值，单位为百分点。各周期用个股涨幅减去同期参考指数涨幅。
 _ABNORMAL_DEV_3D_MAIN = 20.0
 _ABNORMAL_DEV_3D_GEM = 30.0
 _ABNORMAL_DEV_10D = 100.0
 _NEAR_ABNORMAL_RATIO = 0.7
-_HIGH_STREAK = 5  # 连板高度 ≥5：高度与停牌核查风险显著，追高性价比下降
+_HIGH_STREAK = 5  # 连板高度达到该值时，将空间标为偏紧或受限。
 _BREAKDOWN_CHANGE = -9.0  # 当日跌幅 ≤ 此值（近跌停）：直接判技术面走坏
 
 # 回落性质（纯技术面/量价；逻辑面须用最新外部信息核实，见 _NOTES）
@@ -241,10 +238,10 @@ SPACE_ROOMY = "空间充足"
 SPACE_NARROW = "空间偏紧"
 SPACE_TIGHT = "空间受限"
 
-ACTION_CHASE = "追高"
-ACTION_DIP = "低吸"
-ACTION_SKIP = "不参与"
-ACTION_VERIFY = "待核实"
+STANCE_WATCH = "观察"
+STANCE_CAUTION = "谨慎"
+STANCE_AVOID = "回避"
+STANCE_VERIFY = "待核实"
 
 # 板块强度权重（robust-z 分量相对权重；_weighted_z 按在场键归一，不要求和恰好为 1）
 _BOARD_WEIGHTS = (
@@ -256,7 +253,8 @@ _BOARD_WEIGHTS = (
     ("vol_ratio", 0.05),
 )
 
-# 候选粗筛权重（未叠加技术面时的多周期量价口径；历史和为 1.2，只表达相对重要性）
+# 候选粗筛权重（未叠加技术面时的多周期量价口径；历史和为 1.2，只表达相对重要性）。
+# vol_ratio 为东财量比（即时口径），与日线 rel_vol 分开使用。
 _CANDIDATE_WEIGHTS = (
     ("ret5", 0.40),
     ("ret10", 0.30),
@@ -267,16 +265,17 @@ _CANDIDATE_WEIGHTS = (
 
 # 个股强度权重（量能与形态合计 28%）。截面 robust-z 对减去共同基准不变，
 # 因此排名直接用涨幅；超额另行保留给阶段判断，基准缺失也不丢掉价格分量。
+# 量能只用日线 rel_vol（当日量/前 5 日均量）；东财量比 vol_ratio 不混入同一列。
 _STOCK_WEIGHTS = (
     ("ret5", 0.28),
     ("ret10", 0.22),
     ("ret3", 0.14),
     ("ret60", 0.08),
-    ("volume", 0.20),
+    ("rel_vol", 0.20),
     ("ma20", 0.08),
 )
 
-# 底部启动粗排权重（无日线时用；量能优先，供"先取前 N 只精算"）
+# 底部启动粗排权重（无日线时用；量能优先，供"先取前 N 只精算"）。vol_ratio 为东财量比（即时口径）。
 _BOTTOM_WEIGHTS = (
     ("vol_ratio", 0.45),
     ("change_pct", 0.30),
@@ -297,19 +296,20 @@ _NOTES = (
     "日线按预算补取，未覆盖的股票仍参与排名，缺测分项不计分。启动榜覆盖范围见 meta。",
     "概念层已剔除伪概念（昨日回顾/财报事件/资金持仓/指数成分等），行业层做同名层级去重。",
     "主题线＝概念强度 TopN ∪ 行业强度 TopM ∪ 启动分 TopK，再按成分股 Jaccard 合并；概念板块成员口径宽会摊薄涨幅，窄口径行业更贴近真实主线。",
-    "themes[].s_risk / fade_signals 是主题线退潮迹象（阶段回落/当日转跌/承接转弱）的计数等级，只提示「可能在 S 点区域」，不预测后续。",
-    "stocks[].space 用沪深300 近似异动偏离（主板 20%、创业板/科创板 30%，10 日严重异常波动 ≈100%），并含涨停池连板高度；为量级提示，非监管口径。",
-    "stocks[].action（低吸/追高/不参与/待核实）是 regime × stage × 空间 × 所在线 s_risk × 回落性质 的规则映射，非投资建议，不给点位；"
-    "低吸 = 「等回踩确认后介入」，不代表当前正在回调；下跌且回落性质缺测时，低吸和追高改为待核实，不参与优先；"
-    "action_notes 为空 = 默认口径（未退潮、空间未受限、环境未扩散 → 等回踩低吸）。",
+    "themes[].s_risk / fade_signals 是主题线退潮迹象（阶段回落/当日转跌/承接转弱）的计数等级，只提示「可能在走弱区域」，不预测后续。",
+    "stocks[].space.dev3 / dev10 为个股与板块参考指数（上证综指/深证成指/创业板综/科创50）的同期涨幅差，"
+    "各周期独立回退沪深300 并标注。excess3 / excess10 始终相对沪深300。"
+    "模型结合连板高度，3 日阈值为主板 20pp、创业板/科创板 30pp，10 日阈值为 100pp，非监管口径。",
+    "stocks[].stance（观察/谨慎/回避/待核实）是 regime × stage × 空间 × 所在线 s_risk × 回落性质 的规则映射，"
+    "不是投资建议，不给点位；默认观察不等于买入，逻辑面仍须最新外部信息核实；下跌且回落性质缺测时改为待核实，回避优先。",
     "stocks[].pullback 只判技术面性质（缩量回踩 / 放量调整 / 技术面走坏 / 回落性质无法判定），逻辑面（基本面/消息面/催化）本地无数据，"
-    "必须用最新外部信息临时核实（会过期的资料不可用）；核实前不得把回调当低吸理由，无硬逻辑的强势股回调按 A 杀风险对待。",
+    "必须用最新外部信息临时核实（会过期的资料不可用）；核实前不得把回调当关注理由，无硬逻辑的强势股回调按 A 杀风险对待。",
     "bottom[] 是底部启动榜（与「近期强势」互补）：位置还低（5/10/60 日涨幅未超阈值）+ 当日/3 日转强 + 放量，"
     "按 bottom[].launch.points 的启动标志加权分排序（满分 20）——量能 3 条（rv20≥2 / rel_vol≥1.5 / MFI≥60）、"
-    "资金 1 条（主力净流入>0 且占比≥3%）、形态 5 条（收盘高于/等于 MA20 且 0~12% / 贴近站上 MA60 / 收在日内高位 / MACD 柱翻红 / 均线粘合≤3%）各 2 分，"
+    "资金 1 条（东财大单净额代理>0 且占比≥3%）、形态 5 条（收盘高于/等于 MA20 且 0~12% / 贴近站上 MA60 / 收在日内高位 / MACD 柱翻红 / 均线粘合≤3%）各 2 分，"
     "价格（大阳≥5%）与方向（+DI>−DI）各 1 分；bottom[].score 是量价启动分位（粗排与同分次序，与 stocks[].score 的强势分位口径不同）；launch 仅底部榜有值。",
-    "stocks[].main_inflow / main_inflow_pct 是东财「当日主力净流入（元）/ 净占比（%）」，只覆盖个股；"
-    "行业资金、龙虎榜、北向未纳入（体系缺口，需另用 tool / web_search）。",
+    "stocks[].large_order_net_inflow / large_order_net_inflow_pct 是东财「当日大单净额代理（元）/ 净占比（%）」，"
+    "不是真实机构或游资席位数据，只覆盖个股；行业资金、龙虎榜、北向未纳入（体系缺口，需另用 tool / web_search）。",
 )
 
 # ---------------------------------------------------------------- 会话
@@ -685,45 +685,69 @@ def _stock_stage(ex3, ex5, ex10) -> str:
 
 
 def _is_gem(code: str) -> bool:
-    """创业板/科创板（20cm）：异动阈值 30%，与主板 20% 区分开。"""
+    """创业板和科创板使用单独的 3 日模型阈值。"""
     return str(code or "").startswith(GROWTH_BOARD_CODE_PREFIXES)
 
 
-def _space_of(code: str, *, streak: int = 0, excess3=None, excess10=None) -> dict:
-    """剩余空间：偏离异动阈值越近、连板越高，越容易「被迫绕异动」→ 没 b 点。"""
+def _space_benchmark(code: str) -> tuple[str, str]:
+    """按板块选择模型参考指数。"""
+    c = str(code or "").strip()
+    if c.startswith(("300", "301", "302")):
+        return "cyb", "创业板综"
+    if c.startswith(("688", "689")):
+        return "kc", "科创50"
+    if c.startswith(("6", "900")):
+        return "sh", "上证综指"
+    if c.startswith(("0", "2", "3")):
+        return "sz", "深证成指"
+    return "hs300", "沪深300"
+
+
+def _space_of(
+    code: str, *, streak: int = 0, dev3=None, dev10=None,
+    benchmark_label: Optional[str] = None, benchmark10_label: Optional[str] = None,
+) -> dict:
+    """用各周期相对参考指数的涨幅差和连板高度估算剩余空间。"""
     gem = _is_gem(code)
     limit_pct = 20.0 if gem else 10.0
     dev_limit = _ABNORMAL_DEV_3D_GEM if gem else _ABNORMAL_DEV_3D_MAIN
-    dev3 = finite_float(excess3)
-    dev10 = finite_float(excess10)
+    dev3 = finite_float(dev3)
+    dev10 = finite_float(dev10)
+    label3 = benchmark_label or _space_benchmark(code)[1]
+    label10 = benchmark10_label or label3
     parts: list[str] = []
     if dev3 is not None:
-        board = "创业板/科创板" if gem else "主板"
-        parts.append(f"3日偏离 {dev3:+.1f}pp（内部估算，{board}异动阈值 ≈{dev_limit:.0f}%）")
+        parts.append(f"3日偏离 {dev3:+.1f}pp（相对{label3}，模型阈值 {dev_limit:.0f}pp）")
     if dev10 is not None:
-        parts.append(f"10日偏离 {dev10:+.1f}pp（内部阈值 100pp）")
+        parts.append(f"10日偏离 {dev10:+.1f}pp（相对{label10}，模型阈值 {_ABNORMAL_DEV_10D:.0f}pp）")
     notes: list[str] = ["，".join(parts)] if parts else []
     if streak >= 1:
         notes.append(f"涨停池连板 {streak} 板")
     if (dev3 is not None and dev3 >= dev_limit) or (
         dev10 is not None and dev10 >= _ABNORMAL_DEV_10D
     ):
-        label = SPACE_TIGHT
-        notes.append("已达模型偏离阈值，追高空间受限。未纳入换手率等监管指标。")
+        label_state = SPACE_TIGHT
+        notes.append("已达模型偏离阈值。未纳入换手率等监管指标。")
     elif (
         dev3 is not None and dev3 >= dev_limit * _NEAR_ABNORMAL_RATIO
     ) or streak >= _HIGH_STREAK:
-        label = SPACE_NARROW
-        notes.append("接近异动口径或连板高度偏高：剩余空间有限，更适合等回踩而非追高")
+        label_state = SPACE_NARROW
+        notes.append("接近模型偏离阈值或连板高度偏高")
     elif dev3 is None and dev10 is None:
-        label = None
+        label_state = None
         notes.append("偏离数据缺口，无法判定剩余空间")
     else:
-        label = SPACE_ROOMY
+        label_state = SPACE_ROOMY
     return {
-        "label": label,
+        "label": label_state,
         "limit_pct": limit_pct,
         "streak": int(streak),
+        "dev3": _round(dev3),
+        "dev10": _round(dev10),
+        "benchmark3": label3,
+        "benchmark10": label10,
+        "benchmark": label3 if label3 == label10 else f"3日{label3}，10日{label10}",
+        "basis": "模型估算，非监管口径",
         "notes": notes,
     }
 
@@ -762,7 +786,7 @@ def _pullback_of(change_pct, ret3, tech: Optional[dict]) -> Optional[dict]:
         broken = True
     if broken:
         state = PULLBACK_BROKEN
-        notes.append("技术面走坏，先看次日承接，不按低吸处理")
+        notes.append("技术面走坏，先看次日承接，不按回踩机会处理")
     elif rel_vol is None or ma5 is None:
         state = PULLBACK_UNKNOWN
         notes.append("量能或 MA5 存在缺口，回落性质无法判定")
@@ -775,29 +799,28 @@ def _pullback_of(change_pct, ret3, tech: Optional[dict]) -> Optional[dict]:
     return {"state": state, "notes": notes}
 
 
-def _action_for(stage, space, regime, theme_risk=None, pullback=None) -> tuple:
-    """低吸 / 追高 / 不参与：按 regime（大环境）× stage（加速/回落）× 剩余空间 × 所在线退潮 × 回落性质 的映射。
+def _stance_for(stage, space, regime, theme_risk=None, pullback=None) -> tuple:
+    """观察 / 谨慎 / 回避 / 待核实：按 regime（大环境）× stage（加速/回落）× 剩余空间 × 所在线退潮 × 回落性质 的描述性规则映射。
 
-    `低吸` 是「等回踩确认后介入」的口径，不代表该票当前正在回调；只回该 action 相对输入的
-    **新增**信息（默认低吸不追加说明）。纯技术面/结构规则，逻辑面须外部最新核实；非投资建议、不给点位。
+    只输出中性倾向标签，不代表买卖动作；默认「观察」不等于买入，逻辑面须外部最新核实。
     """
     label = str((space or {}).get("label") or "")
     regime = regime or REGIME_UNKNOWN
     if regime == REGIME_DOWN:
-        return ACTION_SKIP, ["环境：普跌无主线（5日上涨概念占比 ≤25% 且无强势簇）"]
+        return STANCE_AVOID, ["环境：普跌无主线（5日上涨概念占比 ≤25% 且无强势簇）"]
     if stage == STAGE_EBB:
-        return ACTION_SKIP, ["个股：阶段退潮（5/10 日相对超额 ≤ −5pp）"]
+        return STANCE_AVOID, ["个股：阶段退潮（5/10 日相对超额 ≤ −5pp）"]
     if (pullback or {}).get("state") == PULLBACK_BROKEN:
-        return ACTION_SKIP, ["个股技术面走坏，先看承接，逻辑面另需最新信息核实"]
+        return STANCE_AVOID, ["个股技术面走坏，先看承接，逻辑面另需最新信息核实"]
     if label == SPACE_TIGHT:
-        return ACTION_SKIP, ["空间受限：已在异动口径内 → 无 b 点（详见 space.notes）"]
+        return STANCE_AVOID, ["空间受限，已达模型偏离阈值（详见 space.notes）"]
     if theme_risk == "高" and stage == STAGE_LEAD:
-        return ACTION_DIP, ["所属主题线已现退潮迹象（s_risk 高、可能是昨日 S 点）→ 不追高"]
+        return STANCE_CAUTION, ["所属主题线已现退潮迹象（s_risk 高），观察承接"]
     if regime == REGIME_BROAD and stage == STAGE_LEAD and label == SPACE_ROOMY:
-        return ACTION_CHASE, ["环境扩散 + 阶段领涨 + 空间充足，扩张期可执行追高"]
+        return STANCE_CAUTION, ["环境扩散、阶段领涨且空间充足，留意加速后的回落风险"]
     if stage == STAGE_COOL:
-        return ACTION_DIP, ["个股：3 日相对超额转负（高位回落，昨日可能已是 S 点）"]
-    return ACTION_DIP, []
+        return STANCE_CAUTION, ["个股：3 日相对超额转负（高位回落，昨日可能已走弱）→ 先看承接"]
+    return STANCE_WATCH, []
 
 
 def _breadth_label(breadth: Optional[float]) -> Optional[str]:
@@ -891,8 +914,8 @@ def stock_record(row: dict) -> Optional[dict]:
         "amount": finite_float(row.get("f6")),
         "turnover": finite_float(row.get("f8")),
         "vol_ratio": finite_float(row.get("f10")),
-        "main_inflow": finite_float(row.get("f62")),
-        "main_inflow_pct": finite_float(row.get("f184")),
+        "large_order_net_inflow": finite_float(row.get("f62")),
+        "large_order_net_inflow_pct": finite_float(row.get("f184")),
         "quote_ts": quote_ts,
         "trade_date": derive_quote_date([{"quote_ts": quote_ts}])[0],
     }
@@ -1278,7 +1301,7 @@ def cluster_themes(
 
 
 def _theme_fade(primary: dict, theme: dict) -> tuple:
-    """主题线的退潮迹象（= 昨日可能已是 S 点的风险）：回落形态 + 当日走弱 + 承接转弱。
+    """主题线的退潮迹象（= 昨日可能已走弱的风险）：回落形态 + 当日走弱 + 承接转弱。
 
     纯描述性事实句 + 计数等级（高 = 退潮阶段或 ≥2 条迹象），不预测后续。
     """
@@ -1533,45 +1556,43 @@ def build_candidates(
 
 
 def _add_excess(frame: pd.DataFrame, benchmark: dict, tech_by_code: dict) -> pd.DataFrame:
-    """加相对沪深300 超额（ex3/5/10/60）与 rel_vol 列；基准缺口保留为空。"""
+    """加相对沪深300 超额（ex3/5/10/60）、对应基准指数的空间偏离、rel_vol 列；基准缺口保留为空。"""
+    day = benchmark.get("as_of")
+    frame["same_day"] = frame.get("trade_date") == day if day else True
+    references = [_space_benchmark(code) for code in frame["code"]]
+    empty = pd.Series(index=frame.index, dtype=float)
     for horizon in _BENCHMARK_HORIZONS:
         key = f"ret{horizon}"
-        bench = finite_float(benchmark.get(f"ret{horizon}_hs300"))
-        if bench is None or key not in frame.columns:
-            frame[f"ex{horizon}"] = float("nan")
-        else:
-            frame[f"ex{horizon}"] = (
-                pd.to_numeric(frame[key], errors="coerce").astype(float) - bench
-            )
-    if benchmark.get("as_of"):
-        different_day = frame["trade_date"] != benchmark["as_of"]
-        frame.loc[different_day, [f"ex{h}" for h in _BENCHMARK_HORIZONS]] = float("nan")
-    frame["rel_vol"] = pd.Series(
-        [
-            finite_float((tech_by_code.get(code) or {}).get("rel_vol"))
-            if isinstance(tech_by_code.get(code), dict)
-            else None
+        hs = finite_float(benchmark.get(f"{key}_hs300"))
+        returns = pd.to_numeric(frame.get(key, empty), errors="coerce")
+        returns = returns.astype(float).where(frame["same_day"])
+        frame[f"ex{horizon}"] = returns - hs if hs is not None else float("nan")
+        if horizon not in (3, 10):
+            continue
+        # 各周期独立选基准。缺一个起点时，不影响另一周期的有效偏离。
+        values, labels = [], []
+        for change, (index, name), same_day in zip(returns, references, frame["same_day"]):
+            base = finite_float(benchmark.get(f"{key}_{index}")) if same_day else None
+            if base is None and same_day:
+                base, name = hs, "沪深300（近似）"
+            values.append(change - base if base is not None else None)
+            labels.append(name if base is not None else "基准缺口")
+        frame[f"space_ex{horizon}"] = values
+        frame[f"space_benchmark{horizon}"] = labels
+
+    def tech_column(key):
+        return pd.Series([
+            finite_float(tech.get(key)) if isinstance(tech := tech_by_code.get(code), dict) else None
             for code in frame["code"]
-        ],
-        index=frame.index,
-    )
-    # 量能单列（日线 rel_vol 优先，缺则用 clist 量比兜底）与形态列（距 MA20）：
-    # 避免「量比 + rel_vol」双口径重复计权，并让强势榜也有形态项。
-    vol_ratio = (
-        pd.to_numeric(frame["vol_ratio"], errors="coerce")
-        if "vol_ratio" in frame.columns
-        else pd.Series(None, index=frame.index, dtype=float)
-    )
-    frame["volume"] = frame["rel_vol"].where(frame["rel_vol"].notna(), vol_ratio)
-    frame["ma20"] = pd.Series(
-        [
-            finite_float((tech_by_code.get(code) or {}).get("vs_ma20_pct"))
-            if isinstance(tech_by_code.get(code), dict)
-            else None
-            for code in frame["code"]
-        ],
-        index=frame.index,
-    )
+        ], index=frame.index)
+
+    frame["rel_vol"] = tech_column("rel_vol")
+    frame["vol_ratio"] = pd.to_numeric(frame.get("vol_ratio", empty), errors="coerce")
+    frame["ma20"] = tech_column("vs_ma20_pct")
+    for suffix in ("", "_pct"):
+        current, legacy = "large_order_net_inflow" + suffix, "main_inflow" + suffix
+        if current not in frame and legacy in frame:
+            frame[current] = frame[legacy]
     return frame
 
 
@@ -1586,15 +1607,15 @@ def _stock_payload(
     stage: str,
     space: dict,
     pullback: Optional[dict],
-    action: str,
-    action_notes: list,
+    stance: str,
+    stance_notes: list,
     launch: Optional[dict] = None,
 ) -> dict:
     """个股 payload：强势榜与底部启动榜共用同一形状（skill 可统一引用）。
 
     `launch` 只有底部启动榜有值（启动标志命中清单与加权分），强势榜为 None。
     """
-    notes, stance = _tech_notes(tech)
+    notes, vol_stance = _tech_notes(tech)
     payload = {
         "code": code,
         "name": item.get("name"),
@@ -1612,20 +1633,21 @@ def _stock_payload(
         "excess10": _round(item.get("ex10")),
         "excess60": _round(item.get("ex60")),
         "vol_ratio": _round(item.get("vol_ratio")),
+        "rel_vol": _round(item.get("rel_vol")),
         "turnover": _round(item.get("turnover")),
-        "main_inflow": _round(item.get("main_inflow"), 0),
-        "main_inflow_pct": _round(item.get("main_inflow_pct")),
+        "large_order_net_inflow": _round(item.get("large_order_net_inflow"), 0),
+        "large_order_net_inflow_pct": _round(item.get("large_order_net_inflow_pct")),
         "amount": _round(item.get("amount"), 0),
         "score": _round(score, 1),
         "launch": launch,
         "stage": stage,
         "space": space,
         "pullback": pullback,
-        "action": action,
-        "action_notes": action_notes,
+        "stance": stance,
+        "stance_notes": stance_notes,
         "themes": themes,
         "role": role,
-        "vol_stance": stance,
+        "vol_stance": vol_stance,
         "tech_notes": notes,
         "tech": (
             {
@@ -1676,7 +1698,7 @@ def _stock_assembly(
     theme_risk: dict,
     launch: Optional[dict] = None,
 ) -> dict:
-    """把一条记录补全成个股 payload（角色 / 阶段 / 空间 / 回落性质 / 操作口径）。"""
+    """把一条记录补全成个股 payload（角色 / 阶段 / 空间 / 回落性质 / 观察倾向）。"""
     code = str(item.get("code"))
     themes = list(cluster_membership.get(code) or [])
     theme_name = themes[0] if themes else None
@@ -1688,22 +1710,24 @@ def _stock_assembly(
     stage = _stock_stage(item.get("ex3"), item.get("ex5"), item.get("ex10"))
     space = _space_of(
         code,
-        streak=int(zt_streak.get(code) or 0),
-        excess3=item.get("ex3"),
-        excess10=item.get("ex10"),
+        streak=int(zt_streak.get(code) or 0) if item["same_day"] else 0,
+        dev3=item.get("space_ex3"),
+        dev10=item.get("space_ex10"),
+        benchmark_label=item["space_benchmark3"],
+        benchmark10_label=item["space_benchmark10"],
     )
     pullback = _pullback_of(item.get("change_pct"), item.get("ret3"), tech)
-    action, action_notes = _action_for(
+    stance, stance_notes = _stance_for(
         stage, space, regime, theme_risk.get(theme_name), pullback
     )
     if (
-        action != ACTION_SKIP
+        stance != STANCE_AVOID
         and pullback
         and pullback["state"] == PULLBACK_UNKNOWN
         and item["change_pct"] < 0
     ):
-        action = ACTION_VERIFY
-        action_notes = ["个股下跌且关键技术指标缺失，先核实量能、均线与最新逻辑面"]
+        stance = STANCE_VERIFY
+        stance_notes = ["个股下跌且关键技术指标缺失，先核实量能、均线与最新逻辑面"]
     return _stock_payload(
         item,
         code=code,
@@ -1714,8 +1738,8 @@ def _stock_assembly(
         stage=stage,
         space=space,
         pullback=pullback,
-        action=action,
-        action_notes=action_notes,
+        stance=stance,
+        stance_notes=stance_notes,
         launch=launch,
     )
 
@@ -1731,7 +1755,7 @@ def rank_stocks(
     regime: Optional[str] = None,
     theme_risk: Optional[dict] = None,
 ) -> list:
-    """第二级：叠加技术全套、相对沪深300 超额、剩余空间与操作口径，输出个股强度榜。"""
+    """第二级：叠加技术全套、相对沪深300 超额、剩余空间估算与观察倾向，输出个股强度榜。"""
     if not candidates:
         return []
     tech_by_code = tech_by_code or {}
@@ -1790,7 +1814,7 @@ def _launch_of(item: dict, tech: Optional[dict]) -> dict:
     """启动标志（量能 / 资金 / 形态为主）：命中 / 缺口清单 + 加权分。
 
     量能：量能突变 rv20≥2、短周期放量 rel_vol≥1.5、资金流 MFI≥60（各 2 分）；
-    资金：主力净流入 > 0 且净占比 ≥3%（2 分）；
+    资金：东财大单净额代理 > 0 且净占比 ≥3%（2 分）；
     形态：收盘高于/等于 MA20 且偏离 0～12%、贴近/站上 MA60（≥−3%）、收在日内高位（≥0.7）、
           MACD 柱翻红、均线粘合（MA5/10/20 离散度 ≤3%）（各 2 分）；
     价格/方向：大阳 ≥5%、+DI > −DI（各 1 分）。满分 20。
@@ -1807,8 +1831,8 @@ def _launch_of(item: dict, tech: Optional[dict]) -> dict:
     plus_di = finite_float(tech.get("plus_di"))
     minus_di = finite_float(tech.get("minus_di"))
     change = finite_float(item.get("change_pct"))
-    main_inflow = finite_float(item.get("main_inflow"))
-    main_pct = finite_float(item.get("main_inflow_pct"))
+    large_inflow = finite_float(item.get("large_order_net_inflow", item.get("main_inflow")))
+    large_pct = finite_float(item.get("large_order_net_inflow_pct", item.get("main_inflow_pct")))
     mas = [finite_float(tech.get(k)) for k in ("ma5", "ma10", "ma20")]
     cluster = None
     if all(v is not None and v > 0 for v in mas):
@@ -1847,14 +1871,14 @@ def _launch_of(item: dict, tech: Optional[dict]) -> dict:
     )
     flag(
         "资金",
-        main_inflow is not None
-        and main_inflow > 0
-        and main_pct is not None
-        and main_pct >= _LAUNCH_MAIN_INFLOW_PCT,
+        large_inflow is not None
+        and large_inflow > 0
+        and large_pct is not None
+        and large_pct >= _LAUNCH_LARGE_ORDER_INFLOW_PCT,
         (
-            f"主力净流入 {main_inflow / 1e8:+.2f}亿（占比 {main_pct:+.1f}%）"
-            if main_inflow is not None and main_pct is not None
-            else "主力资金缺数据"
+            f"东财大单净额代理 {large_inflow / 1e8:+.2f}亿（占比 {large_pct:+.1f}%）"
+            if large_inflow is not None and large_pct is not None
+            else "东财大单净额代理缺数据"
         ),
         _LAUNCH_VOL_POINTS,
     )
@@ -1999,11 +2023,7 @@ def _stock_attribution(stock: dict) -> dict:
 
 
 def fetch_style_info(quote_date: Optional[str] = None) -> dict:
-    """复用 stocks.style 的指数链路，产出风格标签与独立对齐的沪深300 基准。
-
-    风格分类仍使用四指数共同日期；基准不复用该共同窗口，而是按个股报价日
-    `quote_date` 截取沪深300 的起止区间，并单独输出实际基准日 `benchmark_as_of`。
-    """
+    """风格分类取四指数共同日期。沪深300 超额和各板块偏离分别对齐个股报价日。"""
     from stocks import style as style_mod
 
     closes = shared(style_mod.fetch_style_closes)
@@ -2018,20 +2038,34 @@ def fetch_style_info(quote_date: Optional[str] = None) -> dict:
 
     benchmark: dict[str, Any] = {}
     benchmark_as_of = None
-    # 用四指数已观测交易日的并集定位起点。沪深300 缺一日不能挪动所有周期。
-    if quote_date and not closes["hs300"].empty:
-        window = pd.DataFrame(closes).sort_index().loc[:pd.Timestamp(quote_date), "hs300"]
-        last = window.last_valid_index()
+    # 取已观测交易日的并集。每个指数只用同一窗口的起止价，缺一天不能前移起点。
+    space_benchmark_as_of = None
+    if quote_date and any(not series.empty for series in closes.values()):
+        target = pd.Timestamp(quote_date)
+        window = pd.DataFrame(closes).sort_index().loc[:target]
+        last = window["hs300"].last_valid_index()
         if last is not None:
             benchmark_as_of = last.strftime("%Y-%m-%d")
         if benchmark_as_of == quote_date:
             for horizon in _BENCHMARK_HORIZONS:
-                value = style_mod.period_return(window, horizon)
-                benchmark[f"ret{horizon}_hs300"] = _round(value * 100, 2) if value is not None else None
+                value = style_mod.period_return(window["hs300"], horizon)
+                benchmark[f"ret{horizon}_hs300"] = _round(value * 100) if value is not None else None
+        if not window.empty and window.index[-1] == target:
+            sources = {key: key for key, _, _ in style_mod.SPACE_INDEX_META}
+            sources["kc"] = "kc50"  # 复用风格分类已抓取的科创50。
+            for key, source in sources.items():
+                if source not in window:
+                    continue
+                for horizon in (3, 10):
+                    value = style_mod.period_return(window[source], horizon)
+                    if value is not None:
+                        benchmark[f"ret{horizon}_{key}"] = _round(value * 100)
+                        space_benchmark_as_of = quote_date
     return {
         "ok": bool(feat.get("ok")),
         "as_of": as_of,
         "benchmark_as_of": benchmark_as_of,
+        "space_benchmark_as_of": space_benchmark_as_of,
         "state": state,
         "reasons": list(reasons)[:4],
         "benchmark": benchmark,
@@ -2306,8 +2340,12 @@ def analyze(
     if style_info.get("benchmark"):
         style_info.setdefault("benchmark_as_of", style_info.get("as_of"))
     benchmark_as_of = style_info.get("benchmark_as_of")
+    space_as_of = style_info.get("space_benchmark_as_of", benchmark_as_of)
+    style_info["benchmark"] = {
+        key: value for key, value in (style_info.get("benchmark") or {}).items()
+        if quote_date and quote_date == (benchmark_as_of if key.endswith("_hs300") else space_as_of)
+    }
     if not quote_date or benchmark_as_of != quote_date:
-        style_info["benchmark"] = {}
         bench_day = f" {benchmark_as_of}" if benchmark_as_of else "未知"
         notes.append(
             f"基准日期缺口：个股报价日 {quote_date or '未知'}，沪深300基准日{bench_day}，"
@@ -2444,7 +2482,7 @@ def analyze(
         theme_rows, market_rows or [], membership=theme_of, limit=max_candidates
     )
 
-    # —— 6b) 底部启动（与强势榜互补：已走强的多在异动口径内，可参与的多是刚离底）——
+    # —— 6b) 底部启动 ——
     bottom_pool = [
         r
         for r in _records(raw_bottom, stock_record)
@@ -2565,6 +2603,7 @@ def analyze(
             },
             "benchmark": dict(style_info.get("benchmark") or {}),
             "benchmark_as_of": style_info.get("benchmark_as_of"),
+            "space_benchmark_as_of": space_as_of,
             "sentiment": sentiment,
         },
         "meta": {

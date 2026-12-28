@@ -62,17 +62,18 @@ class TestReviewValues(unittest.TestCase):
 
     def test_stock_units_are_local_to_label_date_and_security(self, _):
         stock = {"code": "000573", "trade_date": str(DAY), "amount": 1_756_941_780,
-                 "main_inflow": -226_431_200, "main_inflow_pct": -12.89,
+                 "large_order_net_inflow": -226_431_200, "large_order_net_inflow_pct": -12.89,
                  "tech": {"as_of": str(DAY), "rel_vol": 4.76, "rv20": 7.0}}
         evidence = {"strength": {"data": {"stocks": [stock]}}}
         text = ('<article class="stock-card">000573<div><span>成交额</span><b>175.69 亿</b></div>'
-                '<span>主力净流出 22.64 亿</span><p>主力净流出占成交额 1289%，相对 5 日均量 47.6×，'
+                '<span>东财大单净额流出 22.64 亿</span><p>东财大单净额流出占成交额 1289%，相对 5 日均量 47.6×，'
                 '相对前 20 日均量 0.7 倍。昨日成交额 2 亿元，公告净利润 1.23 亿元。</p></article>')
         expected = (text.replace("175.69 亿", "17.57 亿元").replace("22.64 亿", "2.26 亿元")
                     .replace("1289%", "12.89%").replace("47.6×", "4.76×").replace("0.7 倍", "7.00倍"))
         self.assertEqual(review_checks.checked_html(text, DAY, evidence), expected)
-        token = "{{amount:000573}}，{{main_inflow:000573}}"
-        self.assertEqual(review_checks.checked_html(token, DAY, evidence), "17.57 亿元，主力净流出 2.26 亿元")
+        token = "{{amount:000573}}，{{large_order_net_inflow:000573}}"
+        self.assertEqual(review_checks.checked_html(token, DAY, evidence), "17.57 亿元，东财大单净额流出 2.26 亿元")
+        self.assertEqual(review_checks.checked_html("{{main_inflow:000573}}", DAY, evidence), "东财大单净额流出 2.26 亿元")
         self.assertEqual(review_checks.checked_html(text, date(2026, 12, 25), evidence), text)
 
     def test_rank_and_session_do_not_share_a_denominator_or_a_date(self, _):
@@ -90,14 +91,14 @@ class TestReviewValues(unittest.TestCase):
         self.assertEqual(review_checks.checked_html(page, date(2026, 12, 23), evidence), page)
 
     def test_unambiguous_names_legacy_signed_flow_and_wrong_token_owner(self, _):
-        stock = {"code": "603113", "trade_date": str(DAY), "main_inflow": 32630000}
+        stock = {"code": "603113", "trade_date": str(DAY), "large_order_net_inflow": 32630000}
         row = {**wencai("000700", 68658146.7, 3200846, 21.45), "股票简称": "模塑科技"}
         evidence = {"strength": {"data": {"bottom": [stock]}}, "wencai": {"data": {"rows": [row]}}}
-        page = ("<p>模塑科技收盘封单约 6.87 亿元。</p><p>603113 主力 +3.26 亿</p>"
-                "<p>000700 {{main_inflow:603113}}，回封很快。</p>")
+        page = ("<p>模塑科技收盘封单约 6.87 亿元。</p><p>603113 东财大单净额 +3.26 亿</p>"
+                "<p>000700 {{large_order_net_inflow:603113}}，回封很快。</p>")
         errors = []
         actual = review_checks.checked_html(page, DAY, evidence, report_gap=errors.append)
-        self.assertEqual(actual, "<p>模塑科技收盘封单约 6,866 万元。</p><p>603113 主力 +3,263 万元</p>"
+        self.assertEqual(actual, "<p>模塑科技收盘封单约 6,866 万元。</p><p>603113 东财大单净额流入 3,263 万元</p>"
                          "<p>000700 —，回封很快。</p>")
         self.assertIn("金额字段与所在证券代码不符", errors[0])
 
@@ -143,14 +144,39 @@ class TestReviewValues(unittest.TestCase):
 
     def test_inconsistent_raw_cash_flow_is_not_assumed_to_be_a_text_error(self, _):
         stock = {"code": "000573", "trade_date": str(DAY), "amount": 1e9,
-                 "main_inflow": -1e8, "main_inflow_pct": -10}
+                 "large_order_net_inflow": -1e8, "large_order_net_inflow_pct": -10}
         evidence = {"strength": {"data": {"stocks": [stock]}}}
-        page = "<p>000573 主力净流入 10 亿元，主力净流入占成交额 100%。</p>"
+        page = "<p>000573 东财大单净额流入 10 亿元，东财大单净额流入占成交额 100%。</p>"
         self.assertEqual(review_checks.checked_html(page, DAY, evidence),
-                         "<p>000573 主力净流出 1.00 亿元，主力净流出占成交额 10.00%。</p>")
-        stock["main_inflow_pct"] = -100
-        checked = review_checks.checked_html(page + "{{main_inflow:000573}}", DAY, evidence)
+                         "<p>000573 东财大单净额流出 1.00 亿元，东财大单净额流出占成交额 10.00%。</p>")
+        stock["large_order_net_inflow_pct"] = -100
+        checked = review_checks.checked_html(page + "{{large_order_net_inflow:000573}}", DAY, evidence)
         self.assertEqual(checked.count("与占比不一致"), 3)
+
+    def test_proxy_label_checks_direction_amount_and_percentage(self, _):
+        stock = {"code": "000573", "trade_date": str(DAY), "amount": 1e9,
+                 "large_order_net_inflow": -1e8, "large_order_net_inflow_pct": -10}
+        evidence = {"strength": {"data": {"stocks": [stock]}}}
+        source = ("<p>000573 东财大单净额代理流入 <b>4 亿元</b>，东财大单净额代理占比 +40%，"
+                  "昨日东财大单净额代理 +2 亿。</p>")
+        expected = ("<p>000573 东财大单净额代理流出 <b>1.00 亿元</b>，东财大单净额代理流出占比 10.00%，"
+                    "昨日东财大单净额代理 +2 亿。</p>")
+        self.assertEqual(review_checks.checked_html(source, DAY, evidence), expected)
+        self.assertEqual(review_checks.checked_html(expected, DAY, evidence), expected)
+
+    def test_launch_proxy_amount_and_parenthesized_share_are_checked_together(self, _):
+        stock = {"code": "600001", "trade_date": str(DAY), "amount": 1e9,
+                 "large_order_net_inflow": 1e8, "large_order_net_inflow_pct": 10}
+        evidence = {"strength": {"data": {"bottom": [stock]}}}
+        text = ("<p>600001 东财大单净额代理 +1.00亿（占比 +100.0%），"
+                "昨日东财大单净额代理 +2.00亿（占比 +8.0%），营收 3亿（占比 20%）。</p>")
+        expected = text.replace("+100.0%", "+10.00%")
+        self.assertEqual(review_checks.checked_html(text, DAY, evidence), expected)
+        wrong = "<p>600001 东财大单净额代理流出 −1.00亿，东财大单净额代理流出占比 −10.00%。</p>"
+        self.assertEqual(review_checks.checked_html(wrong, DAY, evidence),
+                         "<p>600001 东财大单净额代理流入 1.00 亿元，东财大单净额代理流入占比 10.00%。</p>")
+        stock["large_order_net_inflow_pct"] = 100
+        self.assertNotIn("+100.0%", review_checks.checked_html(text, DAY, evidence))
 
     def test_chat_keeps_all_supplemental_pages_and_ignores_failed_queries(self, _):
         messages = [{"role": "user"}]

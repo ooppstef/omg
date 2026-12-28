@@ -760,10 +760,11 @@ def schemas() -> list[dict]:
                 "name": "strength",
                 "description": (
                     "近期强势体检（日复盘主用）：market regime + 主题线强度榜（概念∪行业，按成分股重叠合并，可跨行业抱团）"
-                    "+ 个股强度榜（3/5/10/60日涨幅、量比、相对沪深300 超额、日线技术面、剩余空间 space、回落性质 pullback、操作口径 action）"
-                    "+ 底部启动榜 bottom（位置还低 + 当日/3日转强 + 放量 + 启动标志 launch + 主力净流入，字段同个股榜）"
+                    "+ 个股强度榜（3/5/10/60日涨幅、东财量比 vol_ratio、日线 rel_vol、相对沪深300 超额、日线技术面、剩余空间估算 space、回落性质 pullback、观察倾向 stance）"
+                    "+ 底部启动榜 bottom（位置还低 + 当日/3日转强 + 放量 + 启动标志 launch + 东财大单净额代理，字段同个股榜）"
                     "+ 主题线退潮迹象 s_risk / fade_signals。score / turn_score 是同一截面内的分位（0~100），描述性标签非预测概率；"
-                    "space（内部估算）与 action（低吸/追高/不参与/待核实）是规则映射，非建议、不给点位；"
+                    "space.dev3/dev10 按板块参考指数估算偏离（非监管口径），excess3/excess10 始终相对沪深300。"
+                    "stance（观察/谨慎/回避/待核实）是规则映射，非建议、不给点位。"
                     "交易日见 quote_trade_date，启动榜日线覆盖见 meta，缺数据不等同条件未达"
                 ),
                 "parameters": {
@@ -802,10 +803,10 @@ def schemas() -> list[dict]:
             "function": {
                 "name": "leaders",
                 "description": (
-                    "主线龙头的当日分时体检（S 点/退潮前置信号）：问财取近 10 日涨幅前 N 的题材股，"
+                    "主线龙头的日线近似走弱体检（非分时）：问财取近 10 日涨幅前 N 的题材股，"
                     "用新浪日线计算最大涨幅、收盘涨幅和回落 pp，触板开板为近似推断。"
                     "保留问财原始名次和缺失名单，按计划人数计算扩散比例。"
-                    "summary.stage 为未触发、S点预警、S点确认（分时）或数据缺口。"
+                    "summary.stage 为未触发、龙头走弱预警（日线近似）、龙头走弱确认（日线近似）或数据缺口。"
                 ),
                 "parameters": {
                     "type": "object",

@@ -38,16 +38,31 @@ def add_quote(fact, row, day):
     tech = row.get("tech") or {}
     if tech.get("as_of") != day:
         tech = {}
-    fields = ("amount", "main_inflow", "main_inflow_pct", "rel_vol", "rv20")
-    values = {key: _number(row.get(key, tech.get(key))) for key in fields}
+    raw_inflow = row.get("large_order_net_inflow")
+    if raw_inflow is None:
+        raw_inflow = row.get("main_inflow")
+    raw_pct = row.get("large_order_net_inflow_pct")
+    if raw_pct is None:
+        raw_pct = row.get("main_inflow_pct")
+    values = {
+        "amount": _number(row.get("amount", tech.get("amount"))),
+        "large_order_net_inflow": _number(raw_inflow),
+        "large_order_net_inflow_pct": _number(raw_pct),
+        "rel_vol": _number(row.get("rel_vol", tech.get("rel_vol"))),
+        "rv20": _number(row.get("rv20", tech.get("rv20"))),
+    }
     for field, value in values.items():
-        if value is not None and (value >= 0 or field.startswith("main_inflow")):
+        if value is not None and (value >= 0 or field.startswith("large_order_net_inflow")):
             fact.setdefault(field, value)
     # 东财 f184 已是百分数，保留两位小数。只比较同一条记录中的三个原始字段。
-    amount, flow, pct = values["amount"], values["main_inflow"], values["main_inflow_pct"]
+    amount, flow, pct = (
+        values["amount"],
+        values["large_order_net_inflow"],
+        values["large_order_net_inflow_pct"],
+    )
     if row.get("amount") is not None and amount and amount > 0 and flow is not None and pct is not None:
         if abs(flow * 100 / amount - pct) > Decimal("0.005"):
-            fact["flow_error"] = "主力净流入、成交额与占比不一致"
+            fact["flow_error"] = "东财大单净额代理、成交额与占比不一致"
 
 
 def add_seals(facts, mood, rows, day):
@@ -91,20 +106,27 @@ def add_seals(facts, mood, rows, day):
 
 
 STOCK_FIELD = re.compile(
-    r"\{\{(seal_amount|amount|main_inflow):([^{}]*)\}\}(?:\s*(?:[亿万]元?|元)(?![\u4e00-\u9fff]))?"
+    r"\{\{(seal_amount|amount|large_order_net_inflow|main_inflow):([^{}]*)\}\}(?:\s*(?:[亿万]元?|元)(?![\u4e00-\u9fff]))?"
 )
 INLINE_TAG = r"</?(?:span|b|strong|a|em)\b[^>]*>"
 _INLINE = rf"(?:\s|{INLINE_TAG})*"
 QUANTITY_UNIT = r"(?:[亿万]?[元股手]|[亿万]|%)(?=以[上下]|[^\u4e00-\u9fff]|$)"
-_VALUE = r"(?P<number>[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
+_FIGURE = r"[+−-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?"
+_VALUE = rf"(?P<number>{_FIGURE})\s*"
 _MONEY = _VALUE + r"(?P<unit>万亿|亿|万|元)元?(?!\s*[股手])"
 _MARKET = re.compile(r"沪深两市全天成交额" + _INLINE + _MONEY)
 _CHANGE = re.compile(
     r"(?P<prefix>沪深两市全天成交额(?:[^<]|</?(?:a|strong|span|em|small)\b[^>]*>)*?较上一交易日)"
     r"(?P<direction>少|多)\s*" + _MONEY
 )
+_FLOW = r"(?:东财大单净额(?:代理)?(?:流入|流出)?|主力净流[入出])"
+# 启动榜的金额后紧接带符号的占比。单独出现的「占比」可能属于营收或持仓。
+_FLOW_SHARE = re.compile(
+    _FLOW + _INLINE + _FIGURE + r"\s*(?:亿|万|元)元?\s*[（(]\s*占比\s*" + _VALUE + r"(?P<unit>%)(?=\s*[）)])"
+)
 _STOCK = re.compile(
-    r"(?P<label>(?:涨停)?封单(?:金额|额)?|封板资金|主力净流[入出](?:占成交额|占比)?|"
+    r"(?P<label>(?:涨停)?封单(?:金额|额)?|封板资金|"
+    + _FLOW + r"(?:占成交额|占比)?|"
     r"(?<!占)成交额|全天成交|主力(?=\s*[+−-])|相对前?\s*(?:5|20)\s*日均量)"
     r"(?:为|约为|约|仅|[：:])?" + _INLINE + _VALUE + r"(?P<unit>万亿|亿|万|元|%|×|倍)元?(?!\s*[股手])"
 )
@@ -130,13 +152,14 @@ def _replace_value(match, replacement):
 def _error(fact, key):
     if key == "seal_amount":
         return fact.get("seal_error") or (None if key in fact else "缺少同日封单金额")
-    if key in ("amount", "main_inflow", "main_inflow_pct"):
+    if key in ("amount", "large_order_net_inflow", "large_order_net_inflow_pct"):
         return fact.get("flow_error")
 
 
 def render_fields(rendered, facts, gap, *, owner=None):
     def field(match):
-        key, symbols = match.groups()
+        raw_key, symbols = match.groups()
+        key = "large_order_net_inflow" if raw_key == "main_inflow" else raw_key
         if not re.fullmatch(r"\d{6}(?:,\d{6})*", symbols):
             return gap("金额", "证券代码格式有误")
         codes = symbols.split(",")
@@ -153,8 +176,8 @@ def render_fields(rendered, facts, gap, *, owner=None):
             if error or key not in fact:
                 return gap(code, error or "缺少同日金额")
             value += fact[key]
-        if key == "main_inflow":
-            return ("主力净流出 " if value < 0 else "主力净流入 ") + _money(abs(value))
+        if key == "large_order_net_inflow":
+            return ("东财大单净额流出 " if value < 0 else "东财大单净额流入 ") + _money(abs(value))
         return _money(value)
 
     return STOCK_FIELD.sub(field, rendered)
@@ -183,6 +206,16 @@ def render_market(rendered, listing, day, gap):
 
 def check_literals(fragment, code, fact, gap, *, rank=False):
     """兼容旧稿，按原显示精度核对明确标注的数值，不重写同段分析、营收与订单金额。"""
+    def correct_share(match):
+        if _UNRELATED.search(fragment[:match.start()]):
+            return match[0]
+        if error := fact.get("flow_error"):
+            return _replace_value(match, gap(code, error))
+        pct = _number(fact.get("large_order_net_inflow_pct"))
+        if pct is None or _matches(match, pct):
+            return match[0]
+        return _replace_value(match, f"{pct:+.2f}%")
+
     def correct(match):
         if _UNRELATED.search(fragment[:match.start()]):
             return match[0]
@@ -195,36 +228,44 @@ def check_literals(fragment, code, fact, gap, *, rank=False):
             if unit not in ("×", "倍"):
                 return match[0]
         elif "占" in label:
-            key = "main_inflow_pct"
+            key = "large_order_net_inflow_pct"
             if unit != "%":
                 return match[0]
         elif unit not in _SCALE:
             return match[0]
-        elif label.startswith("主力"):
-            key = "main_inflow"
+        elif label.startswith(("主力", "东财大单")):
+            key = "large_order_net_inflow"
         elif label in ("成交额", "全天成交", "amt"):
             key = "amount"
         else:
             key = "seal_amount"
 
-        value = _number(fact.get(key))
+        raw_value = _number(fact.get(key))
         if error := _error(fact, key):
             return _replace_value(match, gap(code, error))
-        if value is None:
+        if raw_value is None:
             return match[0]
-        if "流出" in label:
-            value = -value
-        if _matches(match, value):
+        value = -raw_value if "流出" in label else raw_value
+        # 已写方向时数字应为绝对值，不能让错误方向与负号相互抵消。
+        wrong_direction = ("流出" in label and raw_value > 0) or ("流入" in label and raw_value < 0)
+        if not wrong_direction and not label.startswith("主力") and _matches(match, value):
             return match[0]
         if key == "change_pct":
-            return _replace_value(match, f"{value:+.2f}%".replace("-", "−"))
-        if label == "主力":
-            return _replace_value(match, ("+" if value >= 0 else "−") + _money(abs(value)))
-        if key.startswith("main_inflow") and value < 0:
-            direction = "流出" if "流入" in label else "流入"
-            prefix = _replace_value(match, "").replace(label[:5], "主力净" + direction, 1)
-            return prefix + (_money(-value) if key == "main_inflow" else f"{-value:.2f}%")
+            return _replace_value(match, f"{raw_value:+.2f}%".replace("-", "−"))
+        if key in ("large_order_net_inflow", "large_order_net_inflow_pct"):
+            name = "东财大单净额代理" if "代理" in label else "东财大单净额"
+            sign = "流出" if raw_value < 0 else "流入"
+            if key == "large_order_net_inflow_pct":
+                sign += "占成交额" if "占成交额" in label else "占比"
+                replacement = f"{abs(raw_value):.2f}%"
+            else:
+                replacement = _money(abs(raw_value))
+            return _replace_value(match, replacement).replace(label, name + sign, 1)
         replacement = _money(value) if unit in _SCALE else f"{value:.2f}{unit}"
         return _replace_value(match, replacement)
 
-    return (_RANK if rank else _STOCK).sub(correct, fragment)
+    if rank:
+        return _RANK.sub(correct, fragment)
+    if "占比" in fragment:
+        fragment = _FLOW_SHARE.sub(correct_share, fragment)
+    return _STOCK.sub(correct, fragment)

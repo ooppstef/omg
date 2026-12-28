@@ -174,6 +174,6 @@ def render(evidence, day, *, facts=None):
     )
     return (
         '<div id="limit-up"><div class="limit-up-head"><h3>涨停股复盘</h3>'
-        f'<div class="limit-up-counts"><span>沪深非 ST 样本</span>{counts}</div></div>'
+        f'<div class="limit-up-counts"><span>沪深非 ST、非新股样本</span>{counts}</div></div>'
         f'<div class="stock-grid">{"".join(cards)}</div></div>'
     )

@@ -57,7 +57,7 @@ class TestReviewEvidence(unittest.TestCase):
         self.day = date(2026, 12, 22)
         self.stock = {
             "market": "SH", "code": "688489", "name": "三未信安", "trade_date": self.day.isoformat(),
-            "change_pct": -1.65, "excess3": 20.52, "space": {"label": "空间充足"}, "action": "低吸",
+            "change_pct": -1.65, "excess3": 20.52, "space": {"label": "空间充足"}, "stance": "观察",
         }
         self.evidence = {"strength": {"data": {"stocks": [self.stock]}}}
         names = patch("stocks.db.base_names", return_value={})
@@ -68,10 +68,10 @@ class TestReviewEvidence(unittest.TestCase):
         card = (
             '<article class="card stock-card"><h3>三未信安<span>688489</span></h3>'
             '<div><b>−1.65%</b><span>今日</span></div><div><b>+38.24%</b><span>5 日</span></div>'
-            '<p>3 日偏离 +20.5pp，空间仍充足，action 为“低吸”。</p></article>'
+            '<p>3 日偏离 +20.5pp，空间仍充足，stance 为“观察”。</p></article>'
         )
         self.assertEqual(review_checks.checked_html(card, self.day, self.evidence), card)
-        for old, new in (("−1.65", "−2.65"), ("20.5", "28.1"), ("充足", "偏紧"), ("低吸", "追高")):
+        for old, new in (("−1.65", "−2.65"), ("20.5", "28.1"), ("充足", "偏紧"), ("观察", "回避")):
             with self.subTest(field=new):
                 checked = review_checks.checked_html(card.replace(old, new), self.day, self.evidence)
                 self.assertIn("数据缺口（688489", checked)
@@ -132,6 +132,108 @@ class TestReviewEvidence(unittest.TestCase):
         text = "<p>三未信安 688489，3 日偏离 +20.5pp。</p>"
         self.assertIn("数据缺口（688489", review_checks.checked_html(text, self.day, self.evidence))
         self.assertEqual(review_checks.checked_html(text, self.day, {}), text)
+
+    def test_legacy_hs300_snapshot_uses_excess_only_for_absent_keys(self):
+        space = self.stock["space"]
+        space["benchmark"] = "沪深300（近似）"
+        self.stock["excess10"] = 26
+        text = "<p>688489 3日偏离 +20.5pp，空间充足。</p>"
+        self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        wrong = "<p>688489 10日偏离 +22pp。</p>"
+        self.assertIn("10日偏离与同日行情不符", review_checks.checked_html(wrong, self.day, self.evidence))
+        space["dev3"] = None
+        self.assertIn("3日偏离缺少同日基准或涨幅", review_checks.checked_html(text, self.day, self.evidence))
+
+    def test_legacy_board_snapshot_uses_its_own_same_day_benchmark(self):
+        self.stock.update(ret3=22.52, ret10=27, excess3=19, excess10=26)
+        self.stock["space"]["benchmark"] = "科创50"
+        market = {"benchmark_as_of": str(self.day), "benchmark": {"ret3_kc": 2, "ret10_kc": 5}}
+        self.evidence["strength"]["data"]["market"] = market
+        text = "<p>688489 3日偏离 +20.5pp，10日偏离 +22pp，3日超额 +19pp，空间充足。</p>"
+        self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        for wrong in (text.replace("+20.5", "+19"), text.replace("+22", "+26")):
+            self.assertIn("偏离与同日行情不符", review_checks.checked_html(wrong, self.day, self.evidence))
+        market["benchmark_as_of"] = "2026-12-21"
+        self.assertIn("缺少同日基准", review_checks.checked_html(text, self.day, self.evidence))
+
+    def test_partial_legacy_board_snapshot_does_not_imply_hs300_or_explicit_gap(self):
+        self.stock["space"]["benchmark"] = "科创50"
+        self.stock["excess3"] = 19
+        text = "<p>688489 3日偏离 +20.5pp，空间充足。</p>"
+        self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        self.assertNotIn("dev3", review_checks.stock_facts(self.evidence, str(self.day))["688489"])
+        self.stock["space"]["benchmark"] = "基准缺口"
+        self.assertIn("缺少同日基准", review_checks.checked_html(text, self.day, self.evidence))
+
+    def test_board_deviation_and_hs300_excess_are_checked_separately(self):
+        self.stock.update(excess3=19, excess10=20, space={
+            "benchmark": "科创50", "dev3": 13, "dev10": 14, "label": "空间充足",
+        })
+        text = ("<p>688489 3 日偏离 +13.0pp，3 日超额 +19.0pp，10日偏离 +14pp，"
+                "10日超额 +20pp，观察倾向为「观察」。</p>")
+        self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        for old, new in (("+13", "+19"), ("+19", "+13"), ("+14", "+20"), ("+20", "+14"),
+                         ("「观察」", "「回避」")):
+            with self.subTest(field=old):
+                bad = text.replace(old, new)
+                self.assertIn("数据缺口（688489", review_checks.checked_html(bad, self.day, self.evidence))
+
+    def test_explicit_gap_does_not_borrow_a_different_benchmark(self):
+        self.stock["space"].update(dev3=None, dev10=10)
+        deviation = "<p>688489 3日偏离 +20.5pp</p>"
+        excess = "<p>688489 3日超额 +20.5pp</p>"
+        self.assertIn("数据缺口", review_checks.checked_html(deviation, self.day, self.evidence))
+        self.assertEqual(review_checks.checked_html(excess, self.day, self.evidence), excess)
+        self.stock["excess3"] = None
+        self.stock["space"]["dev3"] = 20.52
+        self.assertEqual(review_checks.checked_html(deviation, self.day, self.evidence), deviation)
+        self.assertIn("数据缺口", review_checks.checked_html(excess, self.day, self.evidence))
+
+    def test_without_snapshot_hs300_excess_does_not_infer_board_space(self):
+        text = "<p>688489 3日超额 +28.1pp，空间仍充足。</p>"
+        self.assertEqual(review_checks.checked_html(text, self.day, {}), text)
+
+    def test_strength_notes_round_trip_with_different_reference_indices(self):
+        from stocks import strength
+
+        stock = strength.rank_stocks(
+            [{**self.stock, "ret3": 20, "ret10": 22}],
+            benchmark={"as_of": str(self.day), "ret3_kc": 7, "ret10_hs300": 8},
+        )[0]
+        self.evidence["strength"]["data"]["stocks"] = [stock]
+        text = f'<p>688489 {stock["space"]["notes"][0]}，3日超额未取得。</p>'
+        self.assertIn("相对科创50", text)
+        self.assertIn("相对沪深300（近似）", text)
+        self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        for old, new in (("科创50", "沪深300"), ("沪深300", "科创50")):
+            wrong = text.replace(old, new)
+            self.assertIn("基准", review_checks.checked_html(wrong, self.day, self.evidence))
+
+    def test_second_stance_cannot_contradict_the_first(self):
+        text = "<p>688489 stance 为观察，观察倾向为回避。</p>"
+        self.assertIn("倾向与规则结果不符", review_checks.checked_html(text, self.day, self.evidence))
+
+    def test_conditional_space_does_not_override_present_facts(self):
+        for phrase in (
+            "当前空间充足，若后续空间受限则回避。",
+            "如果空间受限则回避，当前空间充足。",
+            "如果后续加速，则空间受限。",
+            "目前空间充足。一旦空间偏紧，降低关注。",
+            "当前空间充足，否则观察倾向为回避。",
+            "当前空间充足，否则，空间受限。",
+            "当前空间充足，若3日偏离 +30pp 且空间受限则回避。",
+        ):
+            with self.subTest(phrase=phrase):
+                text = f"<p>688489 {phrase}</p>"
+                self.assertEqual(review_checks.checked_html(text, self.day, self.evidence), text)
+        for phrase in ("当前空间充足，当前空间受限。", "若空间充足则观察，但当前空间受限。"):
+            text = f"<p>688489 {phrase}</p>"
+            self.assertIn("空间与规则结果不符", review_checks.checked_html(text, self.day, self.evidence))
+
+    def test_stock_name_is_not_a_conditional_marker(self):
+        self.stock.update(code="003010", market="SZ", name="若羽臣")
+        text = "<p>若羽臣 003010 当前空间受限。</p>"
+        self.assertIn("空间与规则结果不符", review_checks.checked_html(text, self.day, self.evidence))
 
     def test_prior_day_cannot_override_current_and_same_day_mismatch_is_reported(self):
         row = {"market": "SH", "code": "688489", "name": "德尔股份", "trade_date": "2026-12-21"}

@@ -309,6 +309,68 @@ class TestFetchDegradation(unittest.TestCase):
 
 
 class TestFetchStyleInfo(unittest.TestCase):
+    def test_style_and_stock_benchmarks_share_one_set_of_index_prices(self):
+        from stocks import review_data, style
+
+        dates = pd.bdate_range(end=_DAY, periods=65)
+        prices = pd.Series(range(100, 165), index=dates)
+
+        def fetch(code, start):
+            if code == "399102":
+                raise ValueError("创业板综缺失")
+            return prices
+
+        with review_data.snapshot(), mock.patch.object(style, "fetch_index_close", side_effect=fetch) as get:
+            style_prices = review_data.shared(style.fetch_style_closes)
+            info = strength.fetch_style_info(_DAY)
+        self.assertCountEqual(
+            [call.args[0] for call in get.call_args_list],
+            ["000300", "000852", "000688", "000015", "000001", "399001", "399102"],
+        )
+        self.assertTrue(info["ok"])
+        self.assertEqual(list(style.compute_style_features(style_prices)["frame"]),
+                         ["hs300", "zz1000", "kc50", "dividend"])
+        self.assertNotIn("ret3_cyb", info["benchmark"])
+        self.assertIn("ret3_kc", info["benchmark"])
+
+    def test_board_returns_use_the_same_trading_days_as_hs300(self):
+        dates = pd.bdate_range(end=_DAY, periods=65)
+        prices = pd.Series(range(100, 165), index=dates)
+        closes = {
+            "hs300": prices, "zz1000": prices, "kc50": prices, "dividend": prices,
+            "sh": prices.drop(dates[-4]), "sz": prices.iloc[:-1],
+        }
+        with mock.patch("stocks.style.fetch_style_closes", return_value=closes):
+            info = strength.fetch_style_info(quote_date=_DAY)
+        benchmark = info["benchmark"]
+        self.assertIsNone(benchmark.get("ret3_sh"))
+        self.assertEqual(benchmark["ret10_sh"], benchmark["ret10_hs300"])
+        self.assertEqual(benchmark["ret3_kc"], benchmark["ret3_hs300"])
+        self.assertIsNone(benchmark.get("ret3_sz"))
+        self.assertIsNone(benchmark.get("ret10_sz"))
+        self.assertEqual(info["as_of"], _DAY)
+
+    def test_current_board_survives_stale_hs300(self):
+        dates = pd.bdate_range(end=_DAY, periods=65)
+        prices = pd.Series(range(100, 165), index=dates)
+        closes = {
+            "hs300": prices.iloc[:-1], "zz1000": prices, "kc50": prices,
+            "dividend": prices, "sh": prices,
+        }
+        with mock.patch("stocks.style.fetch_style_closes", return_value=closes):
+            result = strength.analyze(
+                board_rows={"concept": [_board("BK1", "题材")], "industry": []},
+                members_by_board={}, zt_rows=[], bottom_rows=[],
+                market_top_rows=[_stock("600001", "样本", f127=5.0)],
+                tech_by_code={"600001": _tech()},
+            )
+        stock = result["stocks"][0]
+        self.assertEqual(result["market"]["benchmark_as_of"], "2026-10-15")
+        self.assertEqual(result["market"]["space_benchmark_as_of"], _DAY)
+        self.assertIsNone(stock["excess3"])
+        self.assertEqual(stock["space"]["benchmark"], "上证综指")
+        self.assertAlmostEqual(stock["space"]["dev3"], 3.14)
+
     def test_missing_hs300_start_does_not_shift_other_windows(self):
         dates = pd.bdate_range(end=_DAY, periods=65)
         prices = pd.Series(range(100, 165), index=dates)
@@ -719,14 +781,82 @@ class TestCandidates(unittest.TestCase):
         self.assertAlmostEqual(ranked[0]["excess5"], 23.4, places=2)
         self.assertEqual(ranked[0]["stage"], strength.STAGE_LEAD)
         self.assertEqual(sorted(ranked[0]["attribution"].keys()), ["stock", "theme"])
-        # 空间：主板 3 日偏离 7.5pp < 14（20 的 70%）→ 充足；未给 regime → 不追高
+        # 主板 3 日偏离不足 14pp，空间充足。未给 regime 时保持观察。
         self.assertEqual(ranked[0]["space"]["limit_pct"], 10.0)
         self.assertEqual(ranked[0]["space"]["label"], strength.SPACE_ROOMY)
-        self.assertTrue(any("异动阈值" in note for note in ranked[0]["space"]["notes"]))
-        self.assertEqual(ranked[0]["action"], strength.ACTION_DIP)
-        self.assertEqual(ranked[0]["action_notes"], [])  # 默认低吸不追加说明
+        self.assertTrue(any("模型阈值" in note for note in ranked[0]["space"]["notes"]))
+        self.assertEqual(ranked[0]["stance"], strength.STANCE_WATCH)
+        self.assertEqual(ranked[0]["stance_notes"], [])  # 默认观察不追加说明
+        self.assertIsNone(ranked[0]["rel_vol"])
+        self.assertEqual(ranked[0]["vol_ratio"], 2.0)
 
-    def test_rank_stocks_chases_only_in_broad_regime_with_room(self):
+    def test_space_uses_board_benchmark_when_available(self):
+        benchmark = {
+            **_BENCHMARK,
+            "ret3_sh": 0.0, "ret10_sh": 0.0,
+            "ret3_sz": 0.0, "ret10_sz": 0.0,
+            "ret3_cyb": 10.0, "ret10_cyb": 20.0,
+            "ret3_kc": 8.0, "ret10_kc": 16.0,
+        }
+        rows = [
+            {"code": "600001", "name": "沪主板", "price": 10.0, "change_pct": 2.0,
+             "ret3": 5.0, "ret5": 10.0, "ret10": 12.0, "ret60": 15.0,
+             "vol_ratio": 1.2, "turnover": 3.0, "amount": 1e8, "sources": []},
+            {"code": "300001", "name": "创业板", "price": 10.0, "change_pct": 2.0,
+             "ret3": 15.0, "ret5": 10.0, "ret10": 30.0, "ret60": 15.0,
+             "vol_ratio": 1.2, "turnover": 3.0, "amount": 1e8, "sources": []},
+        ]
+        ranked = {row["code"]: row for row in strength.rank_stocks(rows, benchmark=benchmark)}
+        self.assertEqual(ranked["600001"]["space"]["benchmark"], "上证综指")
+        self.assertEqual(ranked["300001"]["space"]["benchmark"], "创业板综")
+        self.assertIn("3日偏离 +5.0pp", ranked["600001"]["space"]["notes"][0])
+        self.assertIn("相对上证综指，模型阈值 20pp", ranked["600001"]["space"]["notes"][0])
+        self.assertIn("3日偏离 +5.0pp", ranked["300001"]["space"]["notes"][0])
+        self.assertIn("相对创业板综，模型阈值 30pp", ranked["300001"]["space"]["notes"][0])
+        self.assertEqual(ranked["600001"]["space"]["basis"], "模型估算，非监管口径")
+
+    def test_daily_volume_ranking_never_substitutes_live_volume_ratio(self):
+        rows = [strength.stock_record(_stock(f"60000{i}", f"样本{i}", f10=ratio))
+                for i, ratio in enumerate((15, 10, 5, 1), start=1)]
+        no_tech = strength.rank_stocks(rows)
+        self.assertEqual(len({stock["score"] for stock in no_tech}), 1)
+        tech = {f"60000{i}": {"rel_vol": i} for i in (2, 3, 4)}
+        ranked = strength.rank_stocks(rows, tech_by_code=tech)
+        self.assertEqual(ranked[0]["code"], "600004")
+        missing = next(item for item in ranked if item["code"] == "600001")
+        self.assertEqual(missing["vol_ratio"], 15)
+        self.assertIsNone(missing["rel_vol"])
+        self.assertLess(missing["score"], ranked[0]["score"])
+
+    def test_each_space_horizon_uses_its_own_available_benchmark(self):
+        row = strength.stock_record(_stock("600001", "样本", f127=20, f160=22))
+        benchmark = {"as_of": _DAY, "ret3_hs300": 1, "ret10_hs300": 2}
+        for board, dev3, dev10, short, long in (
+            ({"ret3_sh": 7}, 13, 20, "上证综指", "沪深300（近似）"),
+            ({"ret10_sh": 8}, 19, 14, "沪深300（近似）", "上证综指"),
+        ):
+            with self.subTest(board=board):
+                stock = strength.rank_stocks([row], benchmark={**benchmark, **board})[0]
+                self.assertEqual((stock["excess3"], stock["excess10"]), (19, 20))
+                space = stock["space"]
+                self.assertEqual((space["dev3"], space["dev10"]), (dev3, dev10))
+                self.assertIn(f"3日{short}", space["benchmark"])
+                self.assertIn(f"10日{long}", space["benchmark"])
+                self.assertIn(short, space["notes"][0])
+                self.assertIn(long, space["notes"][0])
+
+    def test_stale_bottom_quote_never_uses_current_benchmark_or_streak(self):
+        row = strength.stock_record(_stock("600001", "昨日", f124=_TS - 86400, f3=4, f127=5, f10=3))
+        item = strength.rank_bottom(
+            [row], benchmark={**_BENCHMARK, "as_of": _DAY, "ret3_sh": 0, "ret10_sh": 0},
+            zt_streak={"600001": 6},
+        )[0]
+        self.assertIsNone(item["space"]["label"])
+        self.assertIsNone(item["space"]["dev3"])
+        self.assertIsNone(item["space"]["dev10"])
+        self.assertEqual(item["space"]["streak"], 0)
+
+    def test_rank_stocks_leader_is_cautious_in_broad_regime_and_watched_in_huddle(self):
         candidate = {
             "code": "600001", "name": "一号", "price": 10.0, "change_pct": 3.0, "ret3": 5.0,
             "ret5": 20.0, "ret10": 25.0, "ret60": 30.0, "vol_ratio": 2.0, "turnover": 5.0,
@@ -735,14 +865,13 @@ class TestCandidates(unittest.TestCase):
         chosen = strength.rank_stocks(
             [candidate], benchmark=dict(_BENCHMARK), regime=strength.REGIME_BROAD
         )[0]
-        self.assertEqual(chosen["action"], strength.ACTION_CHASE)
-        # 同票在抱团环境（大环境不允许追高）→ 低吸
+        self.assertEqual(chosen["stance"], strength.STANCE_CAUTION)
         huddle = strength.rank_stocks(
             [dict(candidate)], benchmark=dict(_BENCHMARK), regime=strength.REGIME_HUDDLE
         )[0]
-        self.assertEqual(huddle["action"], strength.ACTION_DIP)
+        self.assertEqual(huddle["stance"], strength.STANCE_WATCH)
 
-    def test_rank_stocks_space_tight_means_no_b_point(self):
+    def test_rank_stocks_tight_space_maps_to_avoid(self):
         tight = {
             "code": "300001", "name": "空间样本", "price": 10.0, "change_pct": 20.0, "ret3": 35.0,
             "ret5": 60.0, "ret10": 80.0, "ret60": 90.0, "vol_ratio": 2.0, "turnover": 20.0,
@@ -753,8 +882,9 @@ class TestCandidates(unittest.TestCase):
         )[0]
         self.assertEqual(ranked["space"]["label"], strength.SPACE_TIGHT)
         self.assertEqual(ranked["space"]["limit_pct"], 20.0)
-        self.assertEqual(ranked["action"], strength.ACTION_SKIP)
-        self.assertTrue(any("无 b 点" in note for note in ranked["action_notes"]))
+        self.assertEqual(ranked["stance"], strength.STANCE_AVOID)
+        self.assertTrue(any("已达模型偏离阈值" in note for note in ranked["stance_notes"]))
+        self.assertNotIn("无 b 点", "".join(ranked["stance_notes"]))
 
     def test_is_bottom_start_requires_low_base_and_volume(self):
         ok = {
@@ -790,7 +920,7 @@ class TestCandidates(unittest.TestCase):
         self.assertEqual(ranked[0]["launch"]["points"], 1.0)  # 无日线：只有「大阳」一条
         self.assertEqual(len(ranked[0]["launch"]["miss"]), 10)
         for key in (
-            "score", "stage", "space", "pullback", "action", "action_notes",
+            "score", "stage", "space", "pullback", "stance", "stance_notes",
             "themes", "role", "tech", "tech_notes", "attribution", "vol_stance",
         ):
             self.assertIn(key, ranked[0])
@@ -832,7 +962,7 @@ class TestCandidates(unittest.TestCase):
             },
         )
         self.assertEqual(broken["points"], 6.0)
-        # 资金单独一条：主力净流入为正但占比不足 → 未命中
+        # 旧字段仍可读，大单净额代理为正但占比不足时不计分。
         self.assertEqual(
             strength._launch_of({"change_pct": 0.0, "main_inflow": 1e8, "main_inflow_pct": 1.0}, None)[
                 "points"
@@ -859,7 +989,7 @@ class TestCandidates(unittest.TestCase):
             rows, tech_by_code={"601121": tech_ok}, benchmark=dict(_BENCHMARK)
         )
         self.assertEqual([item["code"] for item in ranked], ["601121", "601122"])
-        # 甲：量能 3 + 形态 5 + 方向 1 = 17（当日仅 +2%，大阳未达；无主力资金字段）
+        # 甲的量能 3 项、形态 5 项、方向 1 项合计 17 分。当日仅 +2%，无大单净额数据。
         self.assertEqual(ranked[0]["launch"]["points"], 17.0)
         self.assertLess(ranked[1]["launch"]["points"], ranked[0]["launch"]["points"])
 
@@ -891,7 +1021,7 @@ class TestCandidates(unittest.TestCase):
 
 
 class TestJudgmentLayer(unittest.TestCase):
-    """判断层：退潮迹象（S 风险）/ 剩余空间（还有没有 b 点）/ 低吸-追高 的规则边界。"""
+    """检查退潮迹象、空间估算和观察倾向的规则边界。"""
 
     def test_board_class_by_code(self):
         for code in ("300001", "301001", "302001", "688001"):
@@ -902,33 +1032,33 @@ class TestJudgmentLayer(unittest.TestCase):
             self.assertEqual(strength._space_of(code)["limit_pct"], 10.0)
 
     def test_space_labels_follow_abnormal_thresholds(self):
-        # 主板：3 日偏离 20 达异动、14 起偏紧
+        # 主板 3 日偏离达到 20pp 时受限，14pp 起偏紧。
         self.assertEqual(
-            strength._space_of("600001", excess3=20.0)["label"], strength.SPACE_TIGHT
+            strength._space_of("600001", dev3=20.0)["label"], strength.SPACE_TIGHT
         )
         self.assertEqual(
-            strength._space_of("600001", excess3=14.0)["label"], strength.SPACE_NARROW
+            strength._space_of("600001", dev3=14.0)["label"], strength.SPACE_NARROW
         )
         self.assertEqual(
-            strength._space_of("600001", excess3=13.9)["label"], strength.SPACE_ROOMY
+            strength._space_of("600001", dev3=13.9)["label"], strength.SPACE_ROOMY
         )
         # 创业板/科创板：阈值 30、21 起偏紧；板块标签必须跟着代码走
-        gem_narrow = strength._space_of("300001", excess3=25.0)
+        gem_narrow = strength._space_of("300001", dev3=25.0)
         self.assertEqual(gem_narrow["label"], strength.SPACE_NARROW)
         self.assertEqual(gem_narrow["limit_pct"], 20.0)
-        self.assertIn("创业板/科创板异动阈值 ≈30%", gem_narrow["notes"][0])
+        self.assertIn("相对创业板综，模型阈值 30pp", gem_narrow["notes"][0])
         self.assertEqual(
-            strength._space_of("300001", excess3=30.0)["label"], strength.SPACE_TIGHT
+            strength._space_of("300001", dev3=30.0)["label"], strength.SPACE_TIGHT
         )
         # 连板高度 ≥5 板偏紧；10 日偏离 ≥100 受限
         self.assertEqual(
             strength._space_of("600001", streak=5)["label"], strength.SPACE_NARROW
         )
         self.assertEqual(
-            strength._space_of("600001", streak=4, excess3=12.0)["label"], strength.SPACE_ROOMY
+            strength._space_of("600001", streak=4, dev3=12.0)["label"], strength.SPACE_ROOMY
         )
         self.assertEqual(
-            strength._space_of("600001", excess10=100.0)["label"], strength.SPACE_TIGHT
+            strength._space_of("600001", dev10=100.0)["label"], strength.SPACE_TIGHT
         )
 
     def test_space_from_zt_streak_in_rank_stocks(self):
@@ -942,56 +1072,56 @@ class TestJudgmentLayer(unittest.TestCase):
         )[0]
         self.assertEqual(ranked["space"]["streak"], 6)
         self.assertEqual(ranked["space"]["label"], strength.SPACE_NARROW)
-        self.assertEqual(ranked["action"], strength.ACTION_DIP)
+        self.assertEqual(ranked["stance"], strength.STANCE_WATCH)
 
-    def test_action_rules_by_regime_and_stage(self):
-        roomy = strength._space_of("600001", excess3=1.0)
-        tight = strength._space_of("600001", excess3=25.0)
-        # 大环境：普跌无主线 → 不参与（追高与低吸都被环境压制）
-        action, why = strength._action_for(strength.STAGE_LEAD, roomy, strength.REGIME_DOWN)
-        self.assertEqual(action, strength.ACTION_SKIP)
+    def test_stance_rules_by_regime_and_stage(self):
+        roomy = strength._space_of("600001", dev3=1.0)
+        tight = strength._space_of("600001", dev3=25.0)
+        # 普跌无主线优先于个股领涨。
+        stance, why = strength._stance_for(strength.STAGE_LEAD, roomy, strength.REGIME_DOWN)
+        self.assertEqual(stance, strength.STANCE_AVOID)
         self.assertTrue(any("普跌" in line for line in why))
-        # 个股退潮 → 不参与
+        # 个股退潮 → 回避
         self.assertEqual(
-            strength._action_for(strength.STAGE_EBB, roomy, strength.REGIME_HUDDLE)[0],
-            strength.ACTION_SKIP,
+            strength._stance_for(strength.STAGE_EBB, roomy, strength.REGIME_HUDDLE)[0],
+            strength.STANCE_AVOID,
         )
-        # 空间受限（强势但没 b 点）→ 不参与
-        action, why = strength._action_for(strength.STAGE_LEAD, tight, strength.REGIME_BROAD)
-        self.assertEqual(action, strength.ACTION_SKIP)
-        self.assertTrue(any("无 b 点" in line for line in why))
-        # 扩散 + 领涨 + 空间充足 → 追高；同条件下抱团 → 低吸（默认不追加说明）
+        # 空间受限 → 回避
+        stance, why = strength._stance_for(strength.STAGE_LEAD, tight, strength.REGIME_BROAD)
+        self.assertEqual(stance, strength.STANCE_AVOID)
+        self.assertTrue(any("已达模型偏离阈值" in line for line in why))
+        # 领涨且空间充足时，扩散环境标谨慎，抱团环境保持观察。
         self.assertEqual(
-            strength._action_for(strength.STAGE_LEAD, roomy, strength.REGIME_BROAD)[0],
-            strength.ACTION_CHASE,
+            strength._stance_for(strength.STAGE_LEAD, roomy, strength.REGIME_BROAD)[0],
+            strength.STANCE_CAUTION,
         )
-        # 所在线已现退潮（s_risk 高）→ 即使环境扩散也不追高
-        action, why = strength._action_for(
+        # 所在线已现退潮时，优先说明主题风险。
+        stance, why = strength._stance_for(
             strength.STAGE_LEAD, roomy, strength.REGIME_BROAD, "高"
         )
-        self.assertEqual(action, strength.ACTION_DIP)
+        self.assertEqual(stance, strength.STANCE_CAUTION)
         self.assertTrue(any("s_risk 高" in line for line in why))
-        action, why = strength._action_for(strength.STAGE_LEAD, roomy, strength.REGIME_HUDDLE)
-        self.assertEqual(action, strength.ACTION_DIP)
+        stance, why = strength._stance_for(strength.STAGE_LEAD, roomy, strength.REGIME_HUDDLE)
+        self.assertEqual(stance, strength.STANCE_WATCH)
         self.assertEqual(why, [])
-        # 技术面走坏（近跌停/放量下跌/跌破 MA5）→ 不参与，不能当低吸机会
+        # 技术面走坏 → 回避
         broken_tech = {"rel_vol": 2.85, "vs_ma5_pct": 2.66, "close_loc": 0.0}
-        action, why = strength._action_for(
+        stance, why = strength._stance_for(
             strength.STAGE_LEAD,
             roomy,
             strength.REGIME_HUDDLE,
             None,
             strength._pullback_of(-9.97, -5.0, broken_tech),
         )
-        self.assertEqual(action, strength.ACTION_SKIP)
+        self.assertEqual(stance, strength.STANCE_AVOID)
         self.assertTrue(any("技术面走坏" in line for line in why))
-        # 高位回落 → 低吸，并提示昨日可能已是 S 点
-        action, why = strength._action_for(strength.STAGE_COOL, roomy, strength.REGIME_HUDDLE)
-        self.assertEqual(action, strength.ACTION_DIP)
-        self.assertTrue(any("S 点" in line for line in why))
-        # regime 缺口 → 按「结构不明」处理，不追高、不追加说明
-        action, why = strength._action_for(strength.STAGE_LEAD, roomy, None)
-        self.assertEqual((action, why), (strength.ACTION_DIP, []))
+        # 高位回落 → 谨慎，并提示昨日可能已走弱
+        stance, why = strength._stance_for(strength.STAGE_COOL, roomy, strength.REGIME_HUDDLE)
+        self.assertEqual(stance, strength.STANCE_CAUTION)
+        self.assertTrue(any("走弱" in line for line in why))
+        # regime 缺口 → 默认观察
+        stance, why = strength._stance_for(strength.STAGE_LEAD, roomy, None)
+        self.assertEqual((stance, why), (strength.STANCE_WATCH, []))
 
     def test_missing_tech_and_falling_stock_requires_verification(self):
         candidate = {
@@ -1011,8 +1141,8 @@ class TestJudgmentLayer(unittest.TestCase):
 
         ranked = strength.rank_stocks([candidate])[0]
 
-        self.assertEqual(ranked["action"], strength.ACTION_VERIFY)
-        self.assertTrue(any("技术指标缺失" in note for note in ranked["action_notes"]))
+        self.assertEqual(ranked["stance"], strength.STANCE_VERIFY)
+        self.assertTrue(any("技术指标缺失" in note for note in ranked["stance_notes"]))
         self.assertIsNone(ranked["tech"])
 
         strong_but_falling = {
@@ -1021,22 +1151,22 @@ class TestJudgmentLayer(unittest.TestCase):
             "ret5": 20.0,
             "ret10": 25.0,
         }
-        chased = strength.rank_stocks(
+        falling = strength.rank_stocks(
             [strong_but_falling],
             benchmark=dict(_BENCHMARK),
             regime=strength.REGIME_BROAD,
         )[0]
-        self.assertEqual(chased["action"], strength.ACTION_VERIFY)
-        self.assertNotIn("可执行追高", "".join(chased["action_notes"]))
+        self.assertEqual(falling["stance"], strength.STANCE_VERIFY)
+        self.assertNotIn("可执行追高", "".join(falling["stance_notes"]))
         partial = strength.rank_stocks(
             [candidate], tech_by_code={"600001": {"adx": 32, "vs_ma5_pct": 3.0}}
         )[0]
-        self.assertEqual(partial["action"], strength.ACTION_VERIFY)
+        self.assertEqual(partial["stance"], strength.STANCE_VERIFY)
         self.assertEqual(partial["pullback"]["state"], strength.PULLBACK_UNKNOWN)
         risk = strength.rank_stocks(
             [candidate], tech_by_code={"600001": {"vs_ma5_pct": -1.0}}
         )[0]
-        self.assertEqual(risk["action"], strength.ACTION_SKIP)
+        self.assertEqual(risk["stance"], strength.STANCE_AVOID)
 
     def test_pullback_states_are_technical_only(self):
         # 未回落 → 不给该字段
@@ -1267,8 +1397,8 @@ class TestAnalyze(unittest.TestCase):
         for stock in payload["stocks"]:
             self.assertIn(stock["space"]["label"], (strength.SPACE_ROOMY, strength.SPACE_NARROW, strength.SPACE_TIGHT))
             self.assertIn(
-                stock["action"],
-                (strength.ACTION_CHASE, strength.ACTION_DIP, strength.ACTION_SKIP, strength.ACTION_VERIFY),
+                stock["stance"],
+                (strength.STANCE_WATCH, strength.STANCE_CAUTION, strength.STANCE_AVOID, strength.STANCE_VERIFY),
             )
             self.assertTrue(stock["pullback"] is None or stock["pullback"]["state"] in (
                 strength.PULLBACK_SHRINK, strength.PULLBACK_MIXED, strength.PULLBACK_BROKEN
@@ -1292,8 +1422,8 @@ class TestAnalyze(unittest.TestCase):
         self.assertEqual(sorted(bottom[0].keys()), sorted(top.keys()))
         self.assertGreater(bottom[0]["launch"]["points"], bottom[-1]["launch"]["points"])
         self.assertTrue(bottom[0]["launch"]["hits"])
-        self.assertEqual(bottom[0]["main_inflow"], 1.2e8)
-        self.assertEqual(bottom[0]["main_inflow_pct"], 5.5)
+        self.assertEqual(bottom[0]["large_order_net_inflow"], 1.2e8)
+        self.assertEqual(bottom[0]["large_order_net_inflow_pct"], 5.5)
         self.assertIsNone(top["launch"])  # 强势榜不带启动标志
         self.assertEqual(bottom[0]["space"]["label"], strength.SPACE_ROOMY)
         self.assertIsNone(bottom[0]["pullback"])
@@ -1346,6 +1476,8 @@ class TestAnalyze(unittest.TestCase):
         self.assertEqual(stocks["600001"]["trade_date"], "2026-10-15")
         self.assertEqual(stocks["600001"]["ret5"], 5.0)
         self.assertIsNone(stocks["600001"]["excess5"])
+        self.assertIsNone(stocks["600001"]["space"]["label"])
+        self.assertIsNone(stocks["600001"]["space"]["dev3"])
         self.assertIsNone(stocks["600001"]["tech"])
         self.assertIsNotNone(stocks["600002"]["excess5"])
         self.assertTrue(any("quote:600001" in err for err in payload["errors"]))

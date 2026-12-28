@@ -9,6 +9,7 @@ from datetime import date
 
 from stocks import db, review_values
 from stocks.review_values import name_key
+from stocks.util import finite_float
 
 # 保留上证指数的市场后缀，避免按平安银行的同日行情核对。
 SH_INDEX = "000001.SH"
@@ -33,9 +34,13 @@ _PARAGRAPH = re.compile(r"<p\b[^>]*>(?P<body>.*?)</p>", re.S | re.I)
 _CARD_NAME = re.compile(r"<h3\b[^>]*>([^<]+?)(?:</h3>)?\s*<span\b[^>]*>\s*\d{6}\b", re.I)
 _LEADER_NAME = re.compile(r"(?:^|\u3000)\s*(\S+)\s+\d{6}\s*[：:]\s*最高")
 _NUMBER = r"\s*[：:]?\s*([+−-]?\d+(?:\.\d+)?)\s*"
-_DEV3 = re.compile(r"(?:3|三)\s*日(?:偏离|超额)" + _NUMBER + r"pp", re.I)
+_REFERENCE = re.compile(r"\s*[（(]\s*相对\s*(上证综指|深证成指|创业板综|科创50|沪深300)")
+_DEV3 = re.compile(r"(?<!\d)(?:3|三)\s*日\s*偏离" + _NUMBER + r"pp", re.I)
 _FIELDS = (
-    ("excess3", "3日偏离", _DEV3),
+    ("dev3", "3日偏离", _DEV3),
+    ("dev10", "10日偏离", re.compile(r"(?<!\d)(?:10|十)\s*日\s*偏离" + _NUMBER + r"pp", re.I)),
+    ("excess3", "3日超额", re.compile(r"(?<!\d)(?:3|三)\s*日\s*超额" + _NUMBER + r"pp", re.I)),
+    ("excess10", "10日超额", re.compile(r"(?<!\d)(?:10|十)\s*日\s*超额" + _NUMBER + r"pp", re.I)),
     ("max_gain", "最高涨幅", re.compile(r"最高(?:涨幅)?" + _NUMBER + "%")),
     ("change_pct", "收盘涨幅", re.compile(r"(?:收盘涨幅|今日涨幅|今日)" + _NUMBER + "%")),
     # 启动卡的「收盘 88%」表示日内位置，财报的「营收 +10%」也不是股价涨幅。
@@ -46,8 +51,12 @@ _FIELDS = (
     ("change_pct", "当日涨幅", re.compile(r"元" + _NUMBER + "%")),
     ("fade_pp", "回落", re.compile(r"回落" + _NUMBER + "pp", re.I)),
 )
-_ACTION = re.compile(r"(?:action|规则动作|操作口径)\s*[为是:：]?\s*[「“]?(低吸|追高|不参与|待核实)", re.I)
+_STANCE = re.compile(r"(?:stance|观察倾向|观察口径|规则倾向|操作口径)\s*[为是:：]?\s*[「“]?(观察|谨慎|回避|待核实)", re.I)
 _SPACE = re.compile(r"空间(?:仍|为)?(充足|偏紧|受限)")
+_CLAUSE = r"[^，,。；;！？!?\n|]*"
+_CONDITION = re.compile(
+    rf"(?:如果|若(?!干)|假如|一旦|否则[，,]?){_CLAUSE}(?:[，,]\s*(?:则|那么|就){_CLAUSE})?"
+)
 
 
 def declared_day(text: str) -> str | None:
@@ -92,8 +101,34 @@ def limit_up_review(evidence, day):
     return {}
 
 
+def _add_returns(fact, row, market, day):
+    space = row.get("space") or {}
+    reference = space.get("benchmark")
+    for horizon in (3, 10):
+        excess, dev = f"excess{horizon}", f"dev{horizon}"
+        if excess in row:
+            fact[excess] = row[excess]
+        if dev in space:
+            fact[dev] = space[dev]  # 显式缺测不能借用其他基准。
+        elif reference in (None, "沪深300", "沪深300（近似）"):
+            if excess in row:
+                fact[dev] = row[excess]
+        elif reference == "基准缺口":
+            fact[dev] = None
+        elif "benchmark" in market:
+            # 过渡版只存了板块基准名，同日快照仍能按原指数还原偏离。
+            from stocks.strength import _space_benchmark
+
+            key, name = _space_benchmark(row["code"])
+            change = finite_float(row.get(f"ret{horizon}"))
+            base = finite_float((market["benchmark"] or {}).get(f"ret{horizon}_{key}"))
+            aligned = market.get("benchmark_as_of") == day and reference == name
+            fact[dev] = round(change - base, 2) if aligned and change is not None and base is not None else None
+
+
 def stock_facts(evidence, day):
     strength = _data(evidence, "strength")
+    market = strength.get("market") or {}
     rank = _data(evidence, "rank")
     facts = {}
     for row in (
@@ -110,9 +145,8 @@ def stock_facts(evidence, day):
         if not row_day or row_day[:10] != day:
             continue
         fact = facts.setdefault(code, {})
-        if "excess3" in row:
-            fact["excess3"] = row["excess3"]
-        for key in ("name", "market", "price", "space", "action", "max_gain", "fade_pp"):
+        _add_returns(fact, row, market, day)
+        for key in ("name", "market", "price", "space", "stance", "max_gain", "fade_pp"):
             value = row.get(key)
             if value is None or (key == "name" and value in ("", code)):
                 continue
@@ -182,30 +216,39 @@ def _fact_gap(code, text, fact, fragment):
     market = re.search(rf"{code}\.(SH|SZ|BJ)\b", text, re.I)
     if market and fact.get("market") and market[1].upper() != fact["market"]:
         return "证券市场与代码不符"
-    if "excess3" in fact and fact["excess3"] is None and _DEV3.search(text):
-        return "3日偏离缺少同日基准或涨幅"
+    space = fact.get("space") or {}
+    # 先去掉「若羽臣」等简称，再排除条件分句，保留同段中其余事实。
+    stock_name = fact.get("name")
+    statements = _CONDITION.sub(" ", text.replace(stock_name, " ") if stock_name else text)
     for key, label, pattern in _FIELDS:
-        value = fact.get(key)
-        if value is None:
+        if key not in fact:
             continue
-        for match in pattern.finditer(text):
+        value = fact[key]
+        relative = key.startswith(("dev", "excess"))
+        for match in pattern.finditer(statements if relative else text):
+            if value is None:
+                return f"{label}缺少同日基准或涨幅"
             raw = match[1].replace("−", "-")
             digits = len(raw.partition(".")[2])
             if abs(float(raw) - value) > 0.5 * 10 ** -digits + 1e-9:
                 return f"{label}与同日行情不符"
-    action = _ACTION.search(text)
-    if action and fact.get("action") and action[1] != fact["action"]:
-        return "动作与规则结果不符"
-    space = _SPACE.search(text)
-    if space and fact.get("space") and "空间" + space[1] != fact["space"]["label"]:
-        return "空间与规则结果不符"
-    if space and space[1] == "充足" and not fact.get("space"):
-        dev = _DEV3.search(text)
-        if dev:
+            if relative and (ref := _REFERENCE.match(statements, match.end())):
+                expected = "沪深300"
+                if key.startswith("dev"):
+                    expected = space.get("benchmark" + key[3:]) or space.get("benchmark") or expected
+                if not expected.startswith(ref[1]):
+                    return f"{label}与同日基准不符"
+    for stance in _STANCE.finditer(statements):
+        if fact.get("stance") and stance[1] != fact["stance"]:
+            return "倾向与规则结果不符"
+    for reported in _SPACE.finditer(statements):
+        if space and "空间" + reported[1] != space["label"]:
+            return "空间与规则结果不符"
+        if not space and reported[1] == "充足" and (dev := _DEV3.search(statements)):
             from stocks.strength import SPACE_ROOMY, _space_of
 
             value = float(dev[1].replace("−", "-"))
-            if _space_of(code, excess3=value)["label"] != SPACE_ROOMY:
+            if _space_of(code, dev3=value)["label"] != SPACE_ROOMY:
                 return "空间与3日偏离不符"
     return None
 
