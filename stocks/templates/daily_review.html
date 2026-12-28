@@ -752,6 +752,18 @@
   .rec-card .line-list { margin-top: 4px; }
   .style-note .line-list { margin-top: 0; }
 
+  #limit-up { margin-top: 24px; scroll-margin-top: 72px; }
+  .limit-up-head, .limit-up-counts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 16px; }
+  .limit-up-head { justify-content: space-between; margin-bottom: 14px; }
+  .limit-up-head h3 { font-size: 1.25rem; }
+  .limit-up-counts { font-size: 13px; color: var(--muted); }
+  .limit-up-counts b { font: 600 16px var(--mono); color: var(--ink); }
+  .limit-up-path { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; color: var(--ink-2); }
+  #limit-up :is(.limit-up-path, .stock-meta):empty { display: none; }
+  #limit-up .stock-card { min-width: 0; overflow-wrap: anywhere; }
+  #limit-up .stock-note:last-child { border-top: 1px solid var(--line); padding-top: 10px; margin-top: auto; }
+  #limit-up .stock-note:last-child b { color: var(--accent); }
+
   /* Recent strength */
   .regime-banner {
     display: grid;
@@ -1167,6 +1179,15 @@
     cursor: pointer;
   }
   .stock-chart-close:hover { background: var(--accent-soft); color: var(--accent); }
+  .stock-groups {
+    padding: 7px 12px;
+    border-radius: 7px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .stock-groups:hover { text-decoration: underline; }
   .stock-chart-tools {
     display: flex;
     align-items: center;
@@ -1493,7 +1514,9 @@
       '<button type="button" class="stock-chart-close" aria-label="关闭">×</button></header>' +
       '<div class="stock-chart-tools"><div class="chart-switch" role="group" aria-label="走势周期">' +
       '<button type="button" data-chart-mode="intraday">分时</button>' +
-      '<button type="button" data-chart-mode="daily">日 K</button></div></div>' +
+      '<button type="button" data-chart-mode="daily">日 K</button></div>' +
+      '<a class="stock-groups" href="http://127.0.0.1:8765/" target="_blank" rel="noopener noreferrer" ' +
+      'title="在本机工作台管理分组。未启动时，请在项目目录运行 python main_controller.py web">管理分组 ↗</a></div>' +
       '<div class="stock-chart-view"></div>';
     document.body.append(dialog);
     dialog.querySelector(".stock-chart-close").addEventListener("click", () => dialog.close());
@@ -1686,6 +1709,9 @@
     const name = (data && data.name) || link.textContent.trim() || code;
     title.textContent = name;
     codeLabel.textContent = (data && data.symbol) || symbol || code;
+    const groups = box.querySelector(".stock-groups");
+    groups.hidden = !/^(?:6\d{5}\.SH|(?:0\d|30)\d{4}\.SZ|\d{6}\.BJ)$/.test(symbol);
+    groups.hash = groups.hidden ? "" : "groups=" + symbol;
     const hasIntraday = !!(data && data.intraday && data.intraday.points && data.intraday.points.length);
     const hasDaily = !!(data && data.daily && data.daily.bars && data.daily.bars.length);
     function show(mode) {

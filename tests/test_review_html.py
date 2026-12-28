@@ -29,6 +29,11 @@ def minimal_body() -> str:
 
 
 class TestReviewHTML(unittest.TestCase):
+    def test_workbench_link_uses_configured_local_port(self):
+        with patch.dict(os.environ, OMG_THS_WEB_PORT="9123"):
+            page = review_html.render_body(minimal_body(), title="测试")
+        self.assertIn('href="http://127.0.0.1:9123/" target="_blank" rel="noopener noreferrer"', page)
+
     def test_render_removes_legacy_explanations_and_print_but_keeps_market_data(self):
         body = minimal_body().replace(
             'head</header>',

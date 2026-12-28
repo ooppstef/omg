@@ -54,6 +54,7 @@ SYSTEM_HTML_REVIEW = """当前启用 omg-daily-review。以下日复盘交付要
 4. 仍须在内部核对证据、交易日和同名证券。冲突、缺失或无法确认的数据及依赖它们的判断直接省略。重要公告可把链接附在事实本身。盘中数据不得当作收盘。
 5. 不输出 <html>、<body>、<script> 或额外摘要。无法输出 HTML 时按相同精简要求给出 Markdown 草稿。
 6. 金额交给渲染器换算，写「封单 {{seal_amount:六位代码}}」「成交额 {{amount:六位代码}}」「{{main_inflow:六位代码}}」「沪深两市全天成交额 {{sh_sz_amount}}」。填实际证券代码，不另写单位。主力资金会自动带流入或流出方向。
+7. 在 rank 里从同日 mood 的 limit_up_review.stocks 选出值得研究和需要警惕的涨停股，解释分歧、次日验证和撤销条件。渲染器会补上梯队和个股卡，不要重复制作。没有同日证据就省略。
 """
 
 _LIMIT_RESULT = {"ok": False, "data": None, "error": "已达本轮 tool 调用上限"}

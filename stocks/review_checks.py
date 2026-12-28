@@ -6,9 +6,9 @@ import html
 import re
 from collections.abc import Callable
 from datetime import date
-from unicodedata import normalize
 
 from stocks import db, review_values
+from stocks.review_values import name_key
 
 # 保留上证指数的市场后缀，避免按平安银行的同日行情核对。
 SH_INDEX = "000001.SH"
@@ -61,10 +61,6 @@ def _data(evidence, name):
     return (evidence.get(name) or {}).get("data") or {}
 
 
-def _name_key(value) -> str:
-    return re.sub(r"\s+", "", normalize("NFKC", str(value)))
-
-
 def add_supplement(evidence, result):
     """合并本轮问财分页和多个龙头池，失败查询不能清掉已取得的证据。"""
     if not isinstance(result, dict) or not result.get("ok"):
@@ -89,7 +85,14 @@ def data_day(evidence: dict) -> str | None:
     )
 
 
-def _stock_facts(evidence, day):
+def limit_up_review(evidence, day):
+    mood = _data(evidence, "mood")
+    if mood and mood[-1].get("trade_date") == day:
+        return mood[-1].get("limit_up_review") or {}
+    return {}
+
+
+def stock_facts(evidence, day):
     strength = _data(evidence, "strength")
     rank = _data(evidence, "rank")
     facts = {}
@@ -100,6 +103,7 @@ def _stock_facts(evidence, day):
         *_data(evidence, "watch_advice").get("items", []),
         *_data(evidence, "list").get("watchlist", []),
         *rank.get("gainers", []), *rank.get("losers", []),
+        *({**stock, "trade_date": day} for stock in limit_up_review(evidence, day).get("stocks", [])),
     ):
         code = row["code"]
         row_day = row.get("trade_date") or row.get("quote_as_of") or row.get("as_of")
@@ -112,7 +116,7 @@ def _stock_facts(evidence, day):
             value = row.get(key)
             if value is None or (key == "name" and value in ("", code)):
                 continue
-            if key in ("name", "market") and key in fact and _name_key(fact[key]) != _name_key(value):
+            if key in ("name", "market") and key in fact and name_key(fact[key]) != name_key(value):
                 fact["conflict"] = True
                 break
             fact[key] = value
@@ -171,8 +175,8 @@ def _fact_gap(code, text, fact, fragment):
     # 固定卡片和龙头明细有独立的简称栏，不依赖本地表能否反查到写错的名字。
     name = _CARD_NAME.search(fragment) or _LEADER_NAME.search(text)
     if name and fact.get("name"):
-        expected = _name_key(fact["name"])
-        mentioned = _name_key(html.unescape(name[1]))
+        expected = name_key(fact["name"])
+        mentioned = name_key(html.unescape(name[1]))
         if not mentioned.endswith(expected):
             return "简称与代码不符"
     market = re.search(rf"{code}\.(SH|SZ|BJ)\b", text, re.I)
@@ -207,11 +211,13 @@ def _fact_gap(code, text, fact, fragment):
 
 
 def checked_html(
-    rendered: str, target: date, evidence: dict, *, report_gap: Callable[[str], None] | None = None
+    rendered: str, target: date, evidence: dict, *, facts: dict | None = None,
+    report_gap: Callable[[str], None] | None = None,
 ) -> str:
     """核对卡片、表格行和段落。交付时单独输出诊断，页面只为冲突项留空。"""
     day = target.isoformat()
-    facts = _stock_facts(evidence, day)
+    if facts is None:
+        facts = stock_facts(evidence, day)
     names, codes = _load_catalog(facts)
 
     def gap(code, reason):

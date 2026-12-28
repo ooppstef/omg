@@ -185,6 +185,7 @@ def _market_args(name: str, args: dict) -> dict:
 
 def _tool_mood(args: dict) -> dict:
     import stocks.mood as mood
+    from stocks import review_limit_up
     from stocks.quote import is_valid_trade_row
 
     with _quiet():
@@ -196,13 +197,14 @@ def _tool_mood(args: dict) -> dict:
         item = dict(row)
         pools = item.pop("pools", None)
         if pools and row is data[-1]:
-            # 东财封板资金以元计。只保留最近一期、按代码索引，不把多日四池交给模型。
+            # 只传最近一期的封单和代表股，不把多日四池交给模型。
+            limit_ups = [s for s in pools.get("zt", []) if is_valid_trade_row(s) and s.get("代码")]
             item["seal_amounts"] = {
                 str(stock["代码"]): amount
-                for stock in pools.get("zt", [])
-                if stock.get("代码") and is_valid_trade_row(stock)
-                and (amount := finite_float(stock.get("封板资金"))) is not None and amount >= 0
+                for stock in limit_ups
+                if (amount := finite_float(stock.get("封板资金"))) is not None and amount >= 0
             }
+            item["limit_up_review"] = review_limit_up.select(limit_ups)
         if pools and pools.get("errors"):
             item["errors"] = item.get("errors", []) + pools["errors"]
         payload.append(item)
@@ -640,7 +642,7 @@ def schemas() -> list[dict]:
             "type": "function",
             "function": {
                 "name": "mood",
-                "description": "涨停四池的描述性启发式情绪标签（非预测概率）",
+                "description": "涨停四池的情绪指标、最新一日涨停梯队和代表股封板明细（非预测概率）",
                 "parameters": {
                     "type": "object",
                     "properties": {

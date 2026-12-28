@@ -130,8 +130,11 @@
       <form id="membership-form">
         <header><h2 id="membership-title">修改分组</h2><button class="icon" type="button" data-close aria-label="关闭"><span data-icon="close"></span></button></header>
         <strong id="membership-stock"></strong>
-        <p class="hint">可同时加入多个分组，取消勾选即从该组移除。</p>
+        <p class="hint">勾选加入，取消勾选移出。保存后同步到同花顺。</p>
         <div id="membership-list"></div>
+        <label class="membership-new">新建分组并加入
+          <input class="input" id="membership-name" placeholder="新分组名称（选填）" maxlength="40" autocomplete="off">
+        </label>
         <footer>
           <span id="membership-summary" role="status"></span>
           <button type="button" class="button" data-close>取消</button>

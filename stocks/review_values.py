@@ -13,6 +13,10 @@ _YI = 100_000_000
 _SCALE = {"元": 1, "万": _WAN, "亿": _YI, "万亿": _WAN * _YI}
 
 
+def name_key(value) -> str:
+    return re.sub(r"\s+", "", normalize("NFKC", str(value)))
+
+
 def _number(value):
     if finite_float(value) is None:
         return None
@@ -72,7 +76,7 @@ def add_seals(facts, mood, rows, day):
         shares = _number(row.get("涨停封单量" + suffix))
         price = _number(row.get("收盘价" + suffix, row.get("最新价", fact.get("price"))))
         if ((symbol and symbol != code) or (market and market != fact.get("market", market))
-                or (name and normalize("NFKC", name) != normalize("NFKC", fact.get("name", name)))):
+                or (name and name_key(name) != name_key(fact.get("name", name)))):
             fact["seal_error"] = "封单证券身份不一致"
         elif amount is None or amount < 0:
             fact["seal_error"] = "封单金额无效"

@@ -19,6 +19,17 @@ function openChart(charts, symbol, chartKey) {
   return document.body.children[0];
 }
 
+test("高亮个股缺图也能去工作台，指数没有分组入口", () => {
+  for (const symbol of ["000001.SZ", "300340.SZ", "688001.SH", "920001.BJ"]) {
+    const link = openChart({}, symbol).querySelector(".stock-groups");
+    assert.equal(link.hidden, false);
+    assert.equal(link.hash, "groups=" + symbol);
+  }
+  const index = openChart({}, "000001.SH", "000001.SH").querySelector(".stock-groups");
+  assert.equal(index.hidden, true);
+  assert.equal(index.hash, "");
+});
+
 test("日 K 成交额刻度区分缺失、零和有效金额", () => {
   for (const [amount, expected] of [[null, "—"], [0, "0元"], [120000000, "1.20亿元"]]) {
     const bar = { date: "2026-12-25", open: 10, close: 11, low: 9, high: 12, amount };

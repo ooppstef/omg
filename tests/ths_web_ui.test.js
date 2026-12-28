@@ -12,7 +12,7 @@ const cloud = { id: "cloud", ths_id: "0_1", name: "云端", readonly: false, sym
 const other = { id: "other", ths_id: "0_2", name: "关注", readonly: false, symbols: ["600519.SH"] };
 const ok = (data) => ({ ok: true, status: 200, json: async () => ({ ok: true, data }) });
 
-async function workbench({ status = ready, groups = [cloud, other], confirm = () => true, sync, mutate, market } = {}) {
+async function workbench({ status = ready, groups = [cloud, other], confirm = () => true, sync, mutate, market, hash = "", catalog = {} } = {}) {
   const document = new Element();
   document.documentElement = new Element();
   document.createElement = () => new Element();
@@ -22,6 +22,7 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
     document,
     IntersectionObserver: class { observe() {} disconnect() {} },
     window: {
+      location: { hash },
       localStorage: { getItem() { return null; }, setItem() {} },
       setTimeout() {},
       confirm,
@@ -29,7 +30,8 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
     fetch: async (url, options) => {
       if (url === "/api/status") return ok(status);
       if (url === "/api/market") return ok(market ? market() : null);
-      if (url === "/api/catalog" || url === "/api/etfs" || url.startsWith("/api/quotes?")) return ok({});
+      if (url === "/api/catalog") return ok(catalog);
+      if (url === "/api/etfs" || url.startsWith("/api/quotes?")) return ok({});
       if (url === "/api/groups" && !options.method) return ok({ groups });
       if (initial && url === "/api/refresh" && options.method === "POST") {
         initial = false;
@@ -231,6 +233,71 @@ test("修改分组允许同一只 ETF 加入多个组，仅提交真正变动，
   rows.querySelectorAll(".name-link")[0].fire("click");
   page.find("#detail-groups").fire("click");
   assert.ok(page.find("#membership-list").querySelectorAll(".group-check").every(el => el.checked));
+});
+
+test("复盘链接等同步后打开个股，保存才建组并同时加入和移出", async () => {
+  const current = { ...cloud, symbols: ["300340.CYB"] };
+  const created = { ...other, id: "new", name: "首板", symbols: [] };
+  const page = await workbench({
+    hash: "#groups=300340.SZ", catalog: { "300340.SZ": ["科恒股份", "KHGF"] },
+    sync: () => ok({ groups: [current, other], status: ready }),
+    mutate: () => ok({ groups: [current, other, created], status: ready }),
+  });
+  assert.equal(page.find("#membership-dialog").open, true);
+  assert.match(page.find("#membership-stock").textContent, /科恒股份/);
+  const checks = page.find("#membership-list").querySelectorAll(".group-check");
+  assert.deepEqual(checks.map(el => el.checked), [true, false]);
+  checks.forEach(check => { check.checked = !check.checked; check.fire("change"); });
+  const input = page.find("#membership-name");
+  input.value = other.name;
+  input.fire("input");
+  await page.find("#membership-form").fire("submit");
+  assert.equal(page.find("#membership-dialog").open, true);
+  assert.match(page.find("#membership-summary").textContent, /已有同名/);
+  input.value = " 首板 ";
+  input.fire("input");
+  assert.equal(page.calls.length, 0);
+  await page.find("#membership-form").fire("submit");
+  assert.deepEqual(page.calls.map(({url, options}) => [url, options.method, JSON.parse(options.body)]), [
+    ["/api/groups", "POST", {name: "首板"}],
+    ["/api/symbols/300340.CYB/groups", "PATCH", {changes: {cloud: false, other: true, new: true}}],
+  ]);
+});
+
+test("没有分组也能建组加入，建组未确认时绝不继续修改归属", async () => {
+  const page = await workbench({ hash: "#groups=600519.SH", groups: [],
+    mutate: () => ok({groups: [], status: ready}) });
+  const input = page.find("#membership-name");
+  assert.equal(page.find("#save-membership").disabled, true);
+  input.value = "复盘";
+  input.fire("input");
+  assert.equal(page.find("#save-membership").disabled, false);
+  await page.find("#membership-form").fire("submit");
+  assert.deepEqual(page.calls.map(call => call.url), ["/api/groups"]);
+  assert.match(page.find("#toast-region").children.at(-1).textContent, /未确认/);
+});
+
+test("新分组已创建但股票写入失败时保留提示和过期状态", async () => {
+  const page = await workbench({ hash: "#groups=600519.SH", groups: [cloud],
+    mutate: url => url === "/api/groups" ? ok({groups: [cloud, {...other, symbols: []}], status: ready}) :
+      {ok: false, json: async () => ({error: "写入未确认", status: {...ready, cache_stale: true}})} });
+  page.find("#membership-name").value = other.name;
+  page.find("#membership-name").fire("input");
+  await page.find("#membership-form").fire("submit");
+  assert.match(page.find("#toast-region").children.at(-1).textContent, /已创建「关注」.*写入未确认/);
+  assert.equal(page.find("#new-group").disabled, true);
+});
+
+test("无效链接和过期自选不能改组，重新同步成功后定位原股票", async () => {
+  const invalid = await workbench({hash: "#groups=600519.SH&remove=all"});
+  assert.ok(!invalid.find("#membership-dialog").open);
+  const page = await workbench({hash: "#groups=000001.SZ", sync() { throw new Error("同步失败"); },
+    mutate: () => ok({groups: [cloud], status: ready}) });
+  assert.ok(!page.find("#membership-dialog").open);
+  await page.find("#refresh-button").fire("click");
+  assert.equal(page.find("#membership-dialog").open, true);
+  assert.match(page.find("#membership-stock").textContent, /000001.SZ/);
+  assert.equal(page.calls.length, 1);
 });
 
 test("日 K 只在详情主动切换时加载，分组列表不预取", async () => {

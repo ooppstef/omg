@@ -214,7 +214,8 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
 .candidate.picked {color:var(--blue); background:var(--selected)}
 #basket {display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:12px; max-height:120px; overflow:auto}
 #basket button {display:inline-flex; gap:5px; align-items:center; padding:5px 8px; color:var(--blue); background:var(--selected); border-radius:5px; font-size:12px}
-#membership-list {max-height:48dvh; overflow:auto; scrollbar-width:thin; display:grid; gap:3px}
+#membership-list {max-height:40dvh; overflow:auto; scrollbar-width:thin; display:grid; gap:3px}
+.membership-new {display:grid; gap:7px; margin-top:14px; padding-top:14px; border-top:1px solid var(--line); font-size:13px}
 .membership {gap:11px; padding:10px 12px; min-width:0; border-radius:6px; cursor:pointer}
 .membership:hover {background:var(--hover)}
 .membership:has(:checked) {background:var(--selected); color:var(--blue)}
@@ -333,6 +334,8 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
   #quote-dialog footer .button {padding-inline:8px}
   .panel-row {padding:4px 0}
   .membership {min-height:44px}
+  #membership-form footer {flex-wrap:wrap}
+  #membership-summary:not(:empty) {flex-basis:100%}
 }
 @media(max-width:365px) {
   .range-col,#breadth {display:none}

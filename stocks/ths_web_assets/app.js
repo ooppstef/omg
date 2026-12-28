@@ -663,14 +663,29 @@
     });
   }
 
-  function editGroups(symbol) {
-    if (!state.groups.some(canEdit)) return;
+  function editGroups(symbol, stockLabel = label(symbol)) {
+    if (state.busy || !cloudReady()) return;
     const changes = new Map();
     const save = $("#save-membership");
     const summary = $("#membership-summary");
-    $("#membership-stock").textContent = label(symbol) + " · " + displayCode(symbol);
-    summary.textContent = "";
-    save.disabled = true;
+    const input = $("#membership-name");
+    input.value = "";
+    function updateSummary() {
+      const name = input.value.trim();
+      if (name && state.groups.some(g => g.name === name)) {
+        save.disabled = true;
+        summary.textContent = "已有同名分组，请清空名称后直接勾选";
+        return;
+      }
+      const added = [...changes.values()].filter(Boolean).length;
+      const removed = changes.size - added;
+      save.disabled = !changes.size && !name;
+      summary.textContent = [name && "新建并加入 1 组", added && "加入 " + added + " 组",
+        removed && "移出 " + removed + " 组"].filter(Boolean).join(" · ");
+    }
+    input.oninput = updateSummary;
+    updateSummary();
+    $("#membership-stock").textContent = stockLabel + " · " + displayCode(symbol);
     const list = $("#membership-list");
     list.replaceChildren();
     for (const g of state.groups) {
@@ -683,10 +698,7 @@
       check.addEventListener("change", () => {
         if (check.checked === selected) changes.delete(g.id);
         else changes.set(g.id, check.checked);
-        save.disabled = !changes.size;
-        const added = [...changes.values()].filter(Boolean).length;
-        const removed = changes.size - added;
-        summary.textContent = [added && "加入 " + added + " 组", removed && "移出 " + removed + " 组"].filter(Boolean).join(" · ");
+        updateSummary();
       });
       row.append(check, el("span", "truncate", g.name));
       if (g.readonly || g.id === state.id) row.append(el("small", "", g.readonly ? "只读" : "当前分组"));
@@ -694,12 +706,23 @@
     }
     $("#membership-form").onsubmit = event => {
       event.preventDefault();
-      if (!changes.size || !state.groups.some(canEdit)) return;
+      const name = input.value.trim();
+      if (save.disabled || state.busy || !cloudReady()) return;
       $("#membership-dialog").close();
       return mutate(async () => {
+        if (name) {
+          const target = await createGroup(name);
+          if (!editable(target)) return toast("未确认可编辑的新分组，未修改股票归属，请同步后核对", "error");
+          changes.set(target.id, true);
+        }
         const path = "/api/symbols/" + encodeURIComponent(symbol) + "/groups";
-        apply(await api(path, "PATCH", {changes: Object.fromEntries(changes)}));
-        toast("已在同花顺更新 " + label(symbol) + " 的分组");
+        try {
+          apply(await api(path, "PATCH", {changes: Object.fromEntries(changes)}));
+        } catch (error) {
+          if (name) error.message = "已创建「" + name + "」，请同步后核对股票归属。" + error.message;
+          throw error;
+        }
+        toast("已在同花顺更新 " + stockLabel + " 的分组");
       });
     };
     $("#membership-dialog").showModal();
@@ -736,6 +759,13 @@
     $("#group-dialog").showModal();
   }
 
+  async function createGroup(name) {
+    const data = await api("/api/groups", "POST", {name});
+    const target = data.groups.find(g => g.name === name && !state.groups.some(old => old.id === g.id));
+    apply(data, target?.id);
+    return target;
+  }
+
   function saveGroup(event) {
     event.preventDefault();
     const sourceId = $("#group-form").dataset.sourceId;
@@ -743,13 +773,11 @@
     if (!name || state.busy || !cloudReady()) return;
     $("#group-dialog").close();
     return mutate(async () => {
-      const data = await api("/api/groups", "POST", {name});
-      const target = data.groups.find(g => g.name === name && !state.groups.some(old => old.id === g.id));
-      apply(data, target?.id);
+      const target = await createGroup(name);
       drawer(false);
       if (!target) return toast("同花顺未返回新分组，请同步自选后核对", "error");
       if (sourceId) {
-        const source = data.groups.find(g => g.id === sourceId);
+        const source = state.groups.find(g => g.id === sourceId);
         if (!source || !editable(target)) {
           return toast("已建组，无法确认来源或目标，未复制股票", "error");
         }
@@ -815,6 +843,19 @@
     toast((from ? "已移动到" : "已复制到") + "同花顺「" + target.name + "」");
   }
 
+  // 复盘链接只定位一只证券，分组变更始终由用户在弹窗中确认。
+  let requestedSymbol = /^#groups=(\d{6}\.(?:SH|SZ|BJ))$/.exec(window.location.hash)?.[1];
+  function openRequestedStock() {
+    if (!requestedSymbol || !cloudReady()) return;
+    const symbol = requestedSymbol;
+    requestedSymbol = null;
+    const aliases = {SH: ["KC", "KCB"], SZ: ["CYB"]};
+    const variants = [symbol, ...(aliases[market(symbol)] || []).map(suffix => code(symbol) + "." + suffix)];
+    const existing = variants.find(s => state.groups.some(g => g.symbols.includes(s)));
+    const target = existing || variants.find(s => state.catalog[s]) || symbol;
+    editGroups(target, stockName(symbol) || label(target));
+  }
+
   async function refresh(initial = false) {
     if (state.busy || state.syncing || !state.status.configured) return;
     state.syncing = true;
@@ -837,6 +878,7 @@
       $("#refresh-button").removeAttribute("aria-busy");
       renderStatus();
       controls();
+      openRequestedStock();
     }
   }
 
@@ -916,11 +958,12 @@
     try {
       const [status, data] = await Promise.all([api("/api/status"), api("/api/groups")]);
       apply({groups: status.cache_stale ? [] : data.groups, status});
-      api("/api/catalog").then(items => {
+      const catalog = api("/api/catalog").then(items => {
         Object.assign(state.catalog, items);
         renderStocks();
         if ($("#add-dialog").open) candidates();
       }).catch(() => toast("本地证券目录未载入", "error"));
+      if (requestedSymbol) await catalog;
     } catch (error) {
       $("#status-text").textContent = "载入失败";
       toast(error.message, "error");

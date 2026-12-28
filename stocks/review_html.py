@@ -18,7 +18,8 @@ from datetime import date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
-from stocks import review_checks, review_charts
+from stocks import review_checks, review_charts, review_limit_up
+from stocks.util import env_int, load_dotenv
 
 SECTION_IDS = (
     "conclusion",
@@ -94,11 +95,11 @@ def validate_body(body: str) -> list[str]:
 
 
 class _ReviewBody(HTMLParser):
-    """去掉旧版固定说明区。只切掉对应的原文区间，不重写行情、链接或 SVG。"""
+    """去掉旧版说明区，在涨跌榜末尾加入同日涨停股。其余原文和 SVG 保持不变。"""
 
     _OMIT = {"masthead-note", "section-sub", "section-note", "disclaimer"}
 
-    def __init__(self, source: str):
+    def __init__(self, source: str, limit_up: str):
         super().__init__()
         self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
@@ -106,6 +107,10 @@ class _ReviewBody(HTMLParser):
         self.cursor = 0
         self.skip = None
         self.depth = 0
+        self.limit_up = limit_up
+        self.rank_depth = 0
+        self.in_nav = False
+        self.rank_link = False
 
     def _offset(self):
         line, column = self.getpos()
@@ -124,6 +129,13 @@ class _ReviewBody(HTMLParser):
                 self.cursor = self._offset() + len(self.get_starttag_text())
                 return
             self.skip, self.depth = tag, 1
+        elif self.limit_up:
+            if tag == "section" and (self.rank_depth or values.get("id") == "rank"):
+                self.rank_depth += 1
+            if tag == "nav":
+                self.in_nav = True
+            if self.in_nav and tag == "a" and values.get("href") == "#rank":
+                self.rank_link = True
 
     def handle_endtag(self, tag):
         if tag == self.skip:
@@ -131,6 +143,19 @@ class _ReviewBody(HTMLParser):
             if not self.depth:
                 self.cursor = self.source.index(">", self._offset()) + 1
                 self.skip = None
+        elif tag == "nav":
+            self.in_nav = False
+        elif tag == "a" and self.rank_link:
+            end = self.source.index(">", self._offset()) + 1
+            self.parts.extend((self.source[self.cursor:end], '<a href="#limit-up">涨停股</a>'))
+            self.cursor = end
+            self.rank_link = False
+        elif not self.skip and tag == "section" and self.rank_depth:
+            self.rank_depth -= 1
+            if not self.rank_depth:
+                end = self._offset()
+                self.parts.extend((self.source[self.cursor:end], self.limit_up))
+                self.cursor = end
 
     def clean(self):
         self.feed(self.source)
@@ -140,11 +165,15 @@ class _ReviewBody(HTMLParser):
         return "".join(self.parts) + self.source[self.cursor:]
 
 
-def render_body(body: str, *, title: str) -> str:
+def render_body(body: str, *, title: str, limit_up: str = "") -> str:
     """把 body fragment 注入固定外壳。"""
     validate_body(body)
-    body = _ReviewBody(body).clean()
+    body = _ReviewBody(body, limit_up).clean()
     shell = load_template()
+    load_dotenv()
+    port = env_int("OMG_THS_WEB_PORT", 8765)
+    if port <= 65535:
+        shell = shell.replace("http://127.0.0.1:8765/", f"http://127.0.0.1:{port}/")
     safe_title = html_lib.escape(str(title), quote=False)
     if shell.count("{{TITLE}}") != 1 or shell.count("{{BODY}}") != 1:
         raise ReviewHTMLError("HTML 模板必须各含一个 {{TITLE}} / {{BODY}} 占位符")
@@ -255,7 +284,7 @@ def _section_for_heading(heading: str) -> str:
         return "market"
     if "主线" in text or "轮动" in text or "题材" in text:
         return "themes"
-    if "涨跌" in text:
+    if "涨跌" in text or "涨停" in text:
         return "rank"
     if "强势" in text:
         return "strength"
@@ -309,10 +338,10 @@ def _fallback_masthead(title: str, data_date: date) -> str:
 </header>"""
 
 
-def _fallback_nav(parts: dict[str, str]) -> str:
+def _fallback_nav(visible: list[str]) -> str:
     links = "".join(
         f'<a href="#{section}">{SECTION_TITLES[section]}</a>'
-        for section in SECTION_IDS if parts[section]
+        for section in visible
     )
     return (
         '<nav class="toc" aria-label="章节导航"><div class="wrap toc-inner">'
@@ -322,32 +351,35 @@ def _fallback_nav(parts: dict[str, str]) -> str:
     )
 
 
-def render_markdown(markdown: str, *, title: str, data_date: str | date) -> str:
+def render_markdown(markdown: str, *, title: str, data_date: str | date, limit_up: str = "") -> str:
     """把 Markdown 复盘渲染成简化但完整的固定 HTML（omg chat 兜底）。"""
     target = parse_date(data_date)
     parts = split_markdown_sections(markdown)
     sections: list[str] = []
+    visible = []
     for index, section in enumerate(SECTION_IDS, start=1):
         content = markdown_to_html(parts[section])
-        if not content:
+        if not content and not (section == "rank" and limit_up):
             sections.append(f'<section id="{section}" hidden></section>')
             continue
+        visible.append(section)
+        article = f'<article class="card"><div class="md-body">{content}</div></article>' if content else ""
         sections.append(
             f"""  <section class="section" id="{section}">
     <div class="section-head"><span class="section-num">{index:02d}</span><div><h2>{SECTION_TITLES[section]}</h2></div></div>
-    <article class="card"><div class="md-body">{content}</div></article>
+    {article}
   </section>"""
         )
     body = "\n".join(
         [
             _fallback_masthead(title, target),
-            _fallback_nav(parts),
+            _fallback_nav(visible),
             '<main id="main" class="wrap">',
             *sections,
             "</main>",
         ]
     )
-    return render_body(body, title=title)
+    return render_body(body, title=title, limit_up=limit_up)
 
 
 def parse_date(value: str | date | datetime | None) -> date:
@@ -450,18 +482,21 @@ def deliver(
     if mode not in {"auto", "body", "markdown"}:
         raise ReviewHTMLError(f"未知渲染模式: {mode}")
     target = parse_date(data_date)
-    day = review_checks.data_day(evidence or {})
+    evidence = evidence or {}
+    day = review_checks.data_day(evidence)
     if day and day != target.isoformat():
         raise ReviewHTMLError(f"归档日 {target} 与行情数据日 {day} 不一致")
+    facts = review_checks.stock_facts(evidence, target.isoformat())
+    limit_up = review_limit_up.render(evidence, target.isoformat(), facts=facts)
     if mode == "body" or (mode == "auto" and looks_like_body(content)):
-        rendered = render_body(content, title=title)
+        rendered = render_body(content, title=title, limit_up=limit_up)
     else:
-        rendered = render_markdown(content, title=title, data_date=target)
+        rendered = render_markdown(content, title=title, data_date=target, limit_up=limit_up)
     rendered = review_checks.checked_html(
-        rendered, target, evidence or {}, report_gap=lambda msg: print(msg, file=sys.stderr)
+        rendered, target, evidence, facts=facts, report_gap=lambda msg: print(msg, file=sys.stderr)
     )
     rendered = review_charts.enhance(
-        rendered, evidence or {}, target, charts=charts
+        rendered, evidence, target, charts=charts
     )
     out = Path(output).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)
