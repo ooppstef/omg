@@ -1188,6 +1188,63 @@
     text-decoration: none;
   }
   .stock-groups:hover { text-decoration: underline; }
+  .groups-notice {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 10px;
+    align-items: start;
+    margin-top: 12px;
+    padding: 12px 14px;
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line));
+    border-radius: 10px;
+    background: var(--accent-soft);
+    color: var(--ink);
+  }
+  .groups-notice[hidden] { display: none; }
+  .groups-notice-icon {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--surface);
+    font: 700 13px/1 var(--sans);
+  }
+  .groups-notice-body strong { display: block; font-size: 14px; }
+  .groups-notice-body p { margin: 3px 0 8px; color: var(--ink-2); font-size: 13px; }
+  .groups-command {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 6px 5px 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+    background: var(--surface);
+  }
+  .groups-command code { font: 600 13px var(--mono); color: var(--ink); }
+  .groups-copy {
+    padding: 3px 8px;
+    border: 0;
+    border-radius: 5px;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font: 12px var(--sans);
+    cursor: pointer;
+  }
+  .groups-copy:hover { background: var(--accent-soft); color: var(--accent); }
+  .groups-notice-close {
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .groups-notice-close:hover { background: var(--accent-soft); color: var(--accent); }
   .stock-chart-tools {
     display: flex;
     align-items: center;
@@ -1494,6 +1551,7 @@
   const priceDigits = code => /^(1|5)/.test(code || "") ? 3 : 2;
 
   let dialog;
+  let groupsNotice;
   function chartData(key) {
     const node = document.getElementById("stock-chart-data");
     if (!node) return;
@@ -1514,17 +1572,12 @@
       .catch(() => false);
     const timeout = new Promise(resolve => setTimeout(() => resolve(false), 800));
     Promise.race([probe, timeout]).then(running => {
+      groupsNotice.hidden = running;
       if (running) {
         const opened = window.open(target, "_blank");
         if (opened) opened.opener = null;
         else window.location.href = target;
-        return;
       }
-      const frame = document.createElement("iframe");
-      frame.hidden = true;
-      frame.src = "omgweb://" + hash;
-      document.body.append(frame);
-      setTimeout(() => frame.remove(), 1500);
     });
   }
 
@@ -1540,10 +1593,34 @@
       '<button type="button" data-chart-mode="intraday">分时</button>' +
       '<button type="button" data-chart-mode="daily">日 K</button></div>' +
       '<a class="stock-groups" href="http://127.0.0.1:8765/" target="_blank" rel="noopener noreferrer" ' +
-      'title="macOS 可通过启动器打开本机工作台。若未打开，请先运行 omg web">管理分组 ↗</a></div>' +
+      'title="在本机工作台管理分组。未启动时，请先命令行运行 omg web">管理分组 ↗</a></div>' +
       '<div class="stock-chart-view"></div>';
     document.body.append(dialog);
     dialog.querySelector(".stock-chart-close").addEventListener("click", () => dialog.close());
+    groupsNotice = el("div", "groups-notice");
+    groupsNotice.hidden = true;
+    groupsNotice.setAttribute("role", "alert");
+    groupsNotice.innerHTML =
+      '<div class="groups-notice-icon" aria-hidden="true">!</div>' +
+      '<div class="groups-notice-body"><strong>本机工作台未启动</strong>' +
+      '<p>请先在命令行启动工作台，再点击「管理分组」：</p>' +
+      '<div class="groups-command"><code>omg web</code>' +
+      '<button type="button" class="groups-copy">复制</button></div></div>' +
+      '<button type="button" class="groups-notice-close" aria-label="关闭提示">×</button>';
+    dialog.append(groupsNotice);
+    groupsNotice.querySelector(".groups-notice-close").addEventListener("click", () => {
+      groupsNotice.hidden = true;
+    });
+    const copyButton = groupsNotice.querySelector(".groups-copy");
+    copyButton.addEventListener("click", () => {
+      const done = () => {
+        copyButton.textContent = "已复制";
+        setTimeout(() => { copyButton.textContent = "复制"; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText("omg web").then(done, () => {});
+      }
+    });
     const groupsLink = dialog.querySelector(".stock-groups");
     groupsLink.addEventListener("click", event => {
       if (!groupsLink.hash) return;

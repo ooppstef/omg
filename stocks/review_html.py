@@ -18,7 +18,8 @@ from datetime import date, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
-from stocks import group_launcher, review_checks, review_charts, review_limit_up
+from stocks import review_checks, review_charts, review_limit_up
+from stocks.util import env_int, load_dotenv
 
 SECTION_IDS = (
     "conclusion",
@@ -172,9 +173,10 @@ def render_body(body: str, *, title: str, limit_up: str = "") -> str:
     validate_body(body)
     body = _ReviewBody(body, limit_up).clean()
     shell = load_template()
-    port = group_launcher.default_port()
+    load_dotenv()
+    port = env_int("OMG_THS_WEB_PORT", 8765)
     if port <= 65535:
-        shell = shell.replace("http://127.0.0.1:8765/", f"{group_launcher.base_url(port)}/")
+        shell = shell.replace("http://127.0.0.1:8765/", f"http://127.0.0.1:{port}/")
     safe_title = html_lib.escape(str(title), quote=False)
     if shell.count("{{TITLE}}") != 1 or shell.count("{{BODY}}") != 1:
         raise ReviewHTMLError("HTML 模板必须各含一个 {{TITLE}} / {{BODY}} 占位符")
@@ -449,8 +451,6 @@ def archive(
     dest = folder / f"{target_data:%Y_%m_%d}_复盘.html"
     if src != dest.resolve():
         shutil.copy2(src, dest)
-    if desktop is None:
-        group_launcher.ensure_installed()
     return dest
 
 

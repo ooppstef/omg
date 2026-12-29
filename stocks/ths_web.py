@@ -6,7 +6,6 @@
 import json
 from pathlib import Path
 import os
-import sys
 import urllib.request
 import webbrowser
 
@@ -219,9 +218,7 @@ def _existing_workbench(url: str) -> bool:
     )
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = sys.argv[1:] if argv is None else list(argv)
-    open_browser = "--no-browser" not in args
+def main() -> None:
     load_dotenv()
     host = "127.0.0.1"
     try:
@@ -231,38 +228,28 @@ def main(argv: list[str] | None = None) -> None:
     if not 1 <= port <= 65535:
         raise SystemExit("OMG_THS_WEB_PORT 必须在 1..65535 之间")
     url = f"http://{host}:{port}"
-
-    def reuse_workbench() -> bool:
-        if not _existing_workbench(url):
-            return False
+    if _existing_workbench(url):
         print(f"工作台已在运行：{url}")
-        if open_browser:
-            webbrowser.open(url)
-        return True
-
-    if reuse_workbench():
+        webbrowser.open(url)
         return
     try:
         server = make_server(host, port, create_app(), threaded=True)
     except (OSError, SystemExit) as exc:
         if isinstance(exc, SystemExit) and exc.code != 1:
             raise
-        if reuse_workbench():
+        if _existing_workbench(url):
+            print(f"工作台已在运行：{url}")
+            webbrowser.open(url)
             return
         raise SystemExit(
             f"工作台无法监听 {host}:{port}，请检查端口占用和权限，或设置 OMG_THS_WEB_PORT 后重试"
         ) from exc
     print(f"同花顺自选工作台：{url}")
     print("按 Ctrl+C 停止。账号与 Cookie 不会写入页面或仓库。")
-    if open_browser:
-        webbrowser.open(url)
+    webbrowser.open(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
-
-
-if __name__ == "__main__":
-    main()

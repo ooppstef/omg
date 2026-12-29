@@ -80,29 +80,31 @@ async function clickGroups(fetch) {
   groups.href = "http://127.0.0.1:9123/#" + groups.hash;
   groups.fire("click");
   await new Promise(setImmediate);
-  return { calls, frames: document.body.children.filter(node => node.tagName === "iframe") };
+  const notice = dialog.children.find(node => node.className === "groups-notice");
+  return { calls, notice };
 }
 
 test("管理分组点击：工作台已启动时直接打开", async () => {
   const probes = [];
-  const { calls, frames } = await clickGroups(async url => {
+  const { calls, notice } = await clickGroups(async url => {
     probes.push(url);
     return { ok: true, text: async () => "omg-ths-web" };
   });
   assert.deepEqual(probes, ["http://127.0.0.1:9123/workbench-ping"]);
   assert.deepEqual(calls, [["http://127.0.0.1:9123/#groups=002439.SZ", "_blank"]]);
-  assert.equal(frames.length, 0);
+  assert.equal(notice.hidden, true);
 });
 
-test("管理分组点击：端口不可达、返回 404 或其他服务时，不打开错误页面", async () => {
+test("管理分组点击：工作台未启动时显示命令行启动提示", async () => {
   for (const fetch of [
     async () => { throw new Error("down"); },
     async () => ({ ok: false, status: 404, text: async () => "omg-ths-web" }),
     async () => ({ ok: true, text: async () => "other" }),
   ]) {
-    const { calls, frames } = await clickGroups(fetch);
+    const { calls, notice } = await clickGroups(fetch);
     assert.equal(calls.length, 0);
-    assert.equal(frames.length, 1);
-    assert.equal(frames[0].src, "omgweb://groups=002439.SZ");
+    assert.equal(notice.hidden, false);
+    assert.match(notice.innerHTML, /本机工作台未启动/);
+    assert.match(notice.innerHTML, /omg web/);
   }
 });
