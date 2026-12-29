@@ -15,6 +15,17 @@ import pandas as pd
 from stocks.util import finite_float
 
 
+def normalize_em_diff(diff) -> list:
+    """东财 clist 的 diff 可能是列表，也可能是按序号索引的字典。"""
+    if not diff:
+        return []
+    if isinstance(diff, dict):
+        return list(diff.values())
+    if isinstance(diff, list):
+        return diff
+    return []
+
+
 def parse_date_series(series) -> pd.Series:
     """解析日期序列（errors=coerce），无效日期保留为 NaT 位置。"""
     return pd.to_datetime(series, errors="coerce", format="mixed")

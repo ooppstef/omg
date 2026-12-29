@@ -172,11 +172,26 @@ def _to_amount_series(df: pd.DataFrame) -> pd.Series:
     return out.set_index("trade_date")["amount"].sort_index()
 
 
+def _index_amount(index_code: str, start_date: str) -> pd.Series:
+    try:
+        with force_direct_http(fail_on_limit=True):
+            df = shared(
+                adata.stock.market.get_market_index,
+                index_code=index_code,
+                start_date=start_date,
+            )
+    except Exception:
+        return pd.Series(dtype=float)
+    if not isinstance(df, pd.DataFrame):
+        return pd.Series(dtype=float)
+    return _to_amount_series(df)
+
+
 def fetch_market_amount(start_date: str) -> pd.Series:
-    sh = adata.stock.market.get_market_index(index_code=SH_INDEX, start_date=start_date)
-    sz = adata.stock.market.get_market_index(index_code=SZ_INDEX, start_date=start_date)
-    sh_s = _to_amount_series(sh)
-    sz_s = _to_amount_series(sz)
+    sh_s = _index_amount(SH_INDEX, start_date)
+    sz_s = _index_amount(SZ_INDEX, start_date)
+    if sh_s.empty or sz_s.empty:
+        return pd.Series(dtype=float)
     aligned = pd.concat([sh_s, sz_s], axis=1, join="inner")
     aligned.columns = ["sh", "sz"]
     return (aligned["sh"] + aligned["sz"]).rename("market_amount")
@@ -545,14 +560,12 @@ def scan_concept_crowding(top: int = 15, workers=None, exclude=None, top_stocks:
     exclude_set = INDUSTRY_EXCLUDE | set(exclude or [])
     start = history_start_date(MAX_HISTORY_YEARS)
     print("获取全市场成交额与东财行业列表（与同花顺同名交集）...")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        industries = pool.submit(list_industries)
-        market_amount = fetch_market_amount(start)
+    market_amount = fetch_market_amount(start)
     if market_amount.empty:
         print("全市场成交额获取失败")
         return []
 
-    industry_df = industries.result()
+    industry_df = list_industries()
     if industry_df is None or industry_df.empty:
         print("获取行业列表失败（东财或同花顺列表不可用）")
         return []

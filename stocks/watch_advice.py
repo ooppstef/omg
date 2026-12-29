@@ -9,10 +9,11 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from stocks import daily_kline
 from stocks.quote import clean_numeric, parse_date_series
 from stocks.universe import A_SHARE_CODE_PREFIXES, market_prefix as _sina_market_prefix
 from stocks.review_data import mark_stale, shared
-from stocks.util import finite_float, recent_date
+from stocks.util import finite_float, force_direct_http, recent_date
 
 MAX_WATCH = 30
 # 足够覆盖 MA60 / MACD 预热
@@ -193,12 +194,17 @@ def _df_from_ak_daily(df: pd.DataFrame, code: str) -> pd.DataFrame:
 
 
 def _fetch_kline_akshare(code: str, *, start: str) -> pd.DataFrame:
-    """新浪日线（akshare）；东财 push2his 在代理下常空返回。"""
+    """优先腾讯前复权，北交所或日线不足时走 akshare 新浪前复权。"""
+    symbol = f"{_sina_market_prefix(code)}{code}"
+    if not symbol.startswith("bj"):
+        try:
+            frame = _df_from_ak_daily(daily_kline.fetch_qfq(symbol, start), code)
+            if len(frame) >= _MIN_BARS:
+                return frame
+        except Exception:
+            pass
     import akshare as ak
 
-    from stocks.util import force_direct_http
-
-    symbol = f"{_sina_market_prefix(code)}{code}"
     start_compact = start.replace("-", "")
     end_compact = recent_date(0).replace("-", "")
     with force_direct_http():
@@ -229,13 +235,12 @@ def mark_stale_tech(code: str) -> None:
 
 
 def _fetch_tech_for_code(code: str, *, start: str) -> tuple[Optional[dict], Optional[str]]:
-    """新浪日线不足时，沪深 A 股可依次使用本地库和 adata。"""
+    """前复权日线不足时，沪深 A 股可依次使用本地库和 adata。"""
     try:
         market = _sina_market_prefix(code)
     except ValueError as exc:
         return None, f"kline:unsupported:{exc}"
 
-    source = "akshare"
     try:
         frame = shared(_fetch_kline_akshare, code, start=start)
         issue = "empty" if frame is None or frame.empty else f"short:{len(frame)}"
@@ -258,6 +263,8 @@ def _fetch_tech_for_code(code: str, *, start: str) -> tuple[Optional[dict], Opti
             if err is not None or len(frame) < _MIN_BARS:
                 detail = type(err).__name__ if err else f"short:{len(frame)}"
                 return None, f"kline:akshare:{issue},local:不足{_MIN_BARS}日,adata:{detail}"
+    else:
+        source = frame.attrs.get("source", "akshare")
 
     try:
         snap = _tech_snapshot(frame)
@@ -625,6 +632,7 @@ def analyze(
             change_pct = finite_float(getattr(row, "change_percent", None))
             quote_as_of = getattr(row, "as_of", None)
             exchange = getattr(row, "market", None)
+            quote_amount = finite_float(getattr(row, "amount", None))
         else:
             code = str(row.get("code") or "").strip()
             name = str(row.get("name") or "")
@@ -634,6 +642,7 @@ def analyze(
             )
             quote_as_of = row.get("as_of", row.get("trade_date"))
             exchange = row.get("market")
+            quote_amount = finite_float(row.get("amount"))
         item_errors: list[str] = []
         quote_day = _as_of_date(quote_as_of)
         if price is None:
@@ -665,6 +674,7 @@ def analyze(
                 "market": exchange,
                 "price": price,
                 "change_pct": change_pct,
+                "amount": quote_amount,
                 "quote_as_of": quote_day,
                 "industry": industry,
                 "concepts": concepts,

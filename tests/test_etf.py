@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pandas as pd
 
+from stocks import daily_kline
 from stocks.etf import (
     CHANGE_SOURCE_ADATA,
     CHANGE_SOURCE_EM_SPOT,
@@ -65,6 +66,22 @@ class TestUniverse(unittest.TestCase):
 
 
 class TestFeaturesAndState(unittest.TestCase):
+    def test_direct_change_source_survives_normalization_and_date_alignment(self):
+        sina = [{"day": "2026-07-20", "open": 1, "high": 1.2, "low": 1, "close": 1.1, "volume": 1000}]
+        tencent = {"data": {"sh510300": {"day": [["2026-07-20", 1, 1.1, 1.2, 1, 10]]}}}
+        for source, payloads in (("sina", [sina]), ("tencent", [[], tencent])):
+            for target in (None, "2026-07-20"):
+                with (
+                    self.subTest(source=source, target=target),
+                    patch.object(daily_kline, "_session") as session,
+                    patch("stocks.etf.adata.fund.market.get_market_etf") as fallback,
+                ):
+                    session.return_value.get.return_value.json.side_effect = payloads
+                    row = analyze_one({"code": "510300"}, _series([1.1]), "2026-07-01", target)
+                    fallback.assert_not_called()
+                    self.assertEqual(row["change_source"], source)
+                    self.assertEqual(row["as_of"], "2026-07-20")
+
     def test_normalize_etf_frame_drops_invalid_latest_price_and_date(self):
         raw = pd.DataFrame(
             [
@@ -214,6 +231,7 @@ class TestFeaturesAndState(unittest.TestCase):
                 }
             ]
         )
+        frame.attrs["source"] = "sina"
         spot = {
             "code": "512690",
             "name": "酒ETF鹏华",

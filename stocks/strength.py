@@ -71,7 +71,7 @@ import pandas as pd
 
 from stocks import watch_advice
 from stocks.universe import A_SHARE_CODE_PREFIXES, GROWTH_BOARD_CODE_PREFIXES, market_prefix
-from stocks.quote import is_valid_trade_row
+from stocks.quote import is_valid_trade_row, normalize_em_diff as _normalize_em_diff
 from stocks.review_data import shared
 from stocks.util import finite_float
 
@@ -342,17 +342,6 @@ def _host_order() -> list:
     if preferred in _EM_HOSTS:
         return [preferred] + [h for h in _EM_HOSTS if h != preferred]
     return list(_EM_HOSTS)
-
-
-def _normalize_em_diff(diff) -> list:
-    """东财 clist 的 diff 可能是 list，也可能是 {"0": {...}}。"""
-    if not diff:
-        return []
-    if isinstance(diff, dict):
-        return list(diff.values())
-    if isinstance(diff, list):
-        return diff
-    return []
 
 
 def _em_page(

@@ -6,9 +6,9 @@ import math
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
-import adata
 import pandas as pd
 
+from stocks import index_daily
 from stocks.review_data import shared
 from stocks.util import env_int, finite_float, recent_date
 
@@ -26,7 +26,6 @@ STATES = (
     STATE_BALANCED,
 )
 
-# 指数代码（adata.get_market_index）
 STYLE_INDEX_META = (
     ("hs300", "000300", "沪深300"),
     ("zz1000", "000852", "中证1000"),
@@ -231,20 +230,7 @@ def classify_style(feat: dict[str, Any]) -> tuple[str, list[str]]:
 
 
 def fetch_index_close(index_code: str, start_date: str) -> pd.Series:
-    df = adata.stock.market.get_market_index(
-        index_code=index_code, k_type=1, start_date=start_date
-    )
-    if df is None or df.empty:
-        return pd.Series(dtype=float)
-    frame = df.copy()
-    date_col = "trade_date" if "trade_date" in frame.columns else "trade_time"
-    frame[date_col] = frame[date_col].astype(str).str[:10]
-    close = pd.to_numeric(frame["close"], errors="coerce")
-    close = close.where(close.map(lambda value: math.isfinite(value) and value > 0))
-    dates = pd.to_datetime(frame[date_col], errors="coerce")
-    series = pd.Series(close.values, index=dates)
-    series = series[~series.index.isna()]
-    return series[~series.index.duplicated(keep="last")].sort_index().dropna()
+    return index_daily.fetch_index_close(index_code, start_date)
 
 
 def fetch_style_closes(calendar_days: int = LOOKBACK_CALENDAR) -> dict[str, pd.Series]:

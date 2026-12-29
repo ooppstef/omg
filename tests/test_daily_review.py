@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import pandas as pd
 import requests
 
-from stocks import ana, leaders, market, mood, review_data, rot, strength, ths_sync, watch_advice, watch_list
+from stocks import ana, index_daily, leaders, market, mood, review_data, rot, strength, ths_sync, watch_advice, watch_list
 from stocks.ai import chat, daily_review, tools
 from stocks.stock_models import StockCurrentPrice
 from tests.test_watch_advice import _fake_ohlcv
@@ -96,6 +96,7 @@ class TestDailyReview(unittest.TestCase):
             cloud.assert_called_once()
             self.assertIn("my_list.txt", result["list"]["data"]["watch_source"])
             self.assertEqual(result["list"]["data"]["watch_source"], result["watch_advice"]["data"]["watch_source"])
+            self.assertEqual(result["watch_advice"]["data"]["items"][0]["amount"], 100)
             watch.assert_called_once_with(watch_list.ListType.WATCH)
             quotes.assert_called_once_with(["600000.SH"])
             self.assertFalse(review_data.active())
@@ -199,13 +200,13 @@ class TestDailyReview(unittest.TestCase):
         dates = pd.bdate_range(end="2026-12-21", periods=12).strftime("%Y-%m-%d")
         history = pd.DataFrame({"trade_date": dates, "change_pct": 3, "amount": 100})
         catalog = pd.DataFrame([{"name": "样本", "index_code": "886001"}])
-        benchmark = history.assign(change_pct=0)
+        benchmark = pd.Series(1.0, index=pd.to_datetime(dates))
         with (
             patch.object(daily_review, "MARKET_TOOLS", ("hot", "rot")),
             patch.object(ana, "get_recent_date", return_value="2026-11-26"),
             patch.object(rot, "get_recent_date", return_value="2026-11-26"),
             patch.object(ana.adata.stock.info, "all_concept_code_ths", return_value=catalog) as codes,
-            patch.object(ana.adata.stock.market, "get_market_index", return_value=benchmark) as bench,
+            patch.object(index_daily, "fetch_index_close", return_value=benchmark) as bench,
             patch.object(ana.adata.stock.market, "get_market_concept_ths", return_value=history) as fetch,
             patch.object(ana.adata.sentiment.hot, "hot_concept_20_ths", return_value=pd.DataFrame()),
             patch.object(rot, "_fetch_stocks_batch", return_value={}),

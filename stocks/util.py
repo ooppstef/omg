@@ -8,6 +8,7 @@ import math
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Iterator, Optional
 from zoneinfo import ZoneInfo
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 _DIRECT_HTTP_LOCK = threading.RLock()
 _DIRECT_HTTP_LOCAL = threading.local()
 _DIRECT_HTTP_USERS = 0
-_DIRECT_HTTP_ORIGINAL_REQUEST = None
+_DIRECT_HTTP_PATCHES = contextlib.ExitStack()
 _DIRECT_HTTP_TIMEOUT_SECONDS = 15
 _MARKET_TZ = ZoneInfo("Asia/Shanghai")
 _DOTENV_LOADED = False
@@ -100,6 +101,64 @@ def fmt_chg(chg) -> str:
     return f"{number:+.2f}%" if number is not None else "-"
 
 
+_THS_SEMAPHORE = threading.BoundedSemaphore(4)
+_THS_BLOCKED_UNTIL = 0.0
+_THS_BLOCK_SECONDS = 120
+
+
+def _is_ths_line(url) -> bool:
+    return bool(url and "d.10jqka.com.cn" in str(url))
+
+
+def _mark_ths_blocked() -> None:
+    global _THS_BLOCKED_UNTIL
+    _THS_BLOCKED_UNTIL = time.monotonic() + _THS_BLOCK_SECONDS
+
+
+def _install_adata_guard() -> None:
+    """仅对直连线程限制同花顺并发和重试，并为 adata 补超时。"""
+    try:
+        from adata.common.utils.sunrequests import sun_requests
+    except Exception:
+        return
+    original = sun_requests.request
+
+    def direct_request(
+        method="get", url=None, times=3, retry_wait_time=1588, proxies=None, wait_time=None, **kwargs
+    ):
+        if _is_ths_line(url) and time.monotonic() < _THS_BLOCKED_UNTIL:
+            raise RuntimeError("同花顺行情接口暂时不可用")
+        is_ths = url and "10jqka.com.cn" in url
+        if is_ths:
+            times = 2
+            retry_wait_time = 0
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = 8
+        guard = _THS_SEMAPHORE if is_ths else contextlib.nullcontext()
+        with guard:
+            return original(
+                method=method,
+                url=url,
+                times=times,
+                retry_wait_time=retry_wait_time,
+                proxies=proxies,
+                wait_time=wait_time,
+                **kwargs,
+            )
+
+    def request(*args, **kwargs):
+        if not getattr(_DIRECT_HTTP_LOCAL, "depth", 0):
+            return original(*args, **kwargs)
+        return direct_request(*args, **kwargs)
+
+    # 默认方法来自类，退出时删除临时实例属性，避免遮住类上的方法。
+    if "request" in vars(sun_requests):
+        _DIRECT_HTTP_PATCHES.callback(setattr, sun_requests, "request", original)
+    else:
+        _DIRECT_HTTP_PATCHES.callback(delattr, sun_requests, "request")
+    sun_requests.request = request
+
+
 @contextlib.contextmanager
 def force_direct_http(*, fail_on_limit: bool = False) -> Iterator[None]:
     """在当前线程内临时强制 requests 直连。
@@ -118,21 +177,25 @@ def force_direct_http(*, fail_on_limit: bool = False) -> Iterator[None]:
     """
     import requests
 
-    global _DIRECT_HTTP_ORIGINAL_REQUEST, _DIRECT_HTTP_USERS
+    global _DIRECT_HTTP_USERS
 
     with _DIRECT_HTTP_LOCK:
         if _DIRECT_HTTP_USERS == 0:
+            _install_adata_guard()
             original_request = requests.Session.request
-            _DIRECT_HTTP_ORIGINAL_REQUEST = original_request
+            _DIRECT_HTTP_PATCHES.callback(setattr, requests.Session, "request", original_request)
 
             def _direct_request(self, method, url, **kwargs):
-                if getattr(_DIRECT_HTTP_LOCAL, "depth", 0) > 0:
-                    # 空字符串会覆盖环境变量和 Session.proxies；同时覆盖 ALL_PROXY。
-                    kwargs["proxies"] = {"http": "", "https": "", "all": ""}
-                    if kwargs.get("timeout") is None:
-                        kwargs["timeout"] = _DIRECT_HTTP_TIMEOUT_SECONDS
+                if not getattr(_DIRECT_HTTP_LOCAL, "depth", 0):
+                    return original_request(self, method, url, **kwargs)
+                # 空字符串会覆盖环境变量和 Session.proxies；同时覆盖 ALL_PROXY。
+                kwargs["proxies"] = {"http": "", "https": "", "all": ""}
+                if kwargs.get("timeout") is None:
+                    kwargs["timeout"] = _DIRECT_HTTP_TIMEOUT_SECONDS
                 response = original_request(self, method, url, **kwargs)
-                if getattr(_DIRECT_HTTP_LOCAL, "fail_on_limit", False) and response.status_code == 429:
+                if response.status_code in (403, 429) and _is_ths_line(url):
+                    _mark_ths_blocked()
+                if getattr(_DIRECT_HTTP_LOCAL, "fail_on_limit", False) and response.status_code >= 400:
                     response.raise_for_status()
                 return response
 
@@ -150,5 +213,4 @@ def force_direct_http(*, fail_on_limit: bool = False) -> Iterator[None]:
             _DIRECT_HTTP_LOCAL.depth -= 1
             _DIRECT_HTTP_USERS -= 1
             if _DIRECT_HTTP_USERS == 0:
-                requests.Session.request = _DIRECT_HTTP_ORIGINAL_REQUEST  # type: ignore[method-assign]
-                _DIRECT_HTTP_ORIGINAL_REQUEST = None
+                _DIRECT_HTTP_PATCHES.close()

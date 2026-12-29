@@ -19,8 +19,9 @@ from typing import Callable, Optional
 import pandas as pd
 import requests
 
+from stocks.quote import normalize_em_diff as _normalize_em_diff
 from stocks.review_data import shared
-from stocks.util import env_int
+from stocks.util import env_int, force_direct_http
 
 HOT_CONCEPT_TOP = 20
 MAX_CONCEPTS = 3
@@ -80,17 +81,6 @@ def _lock_for(registry: dict[str, threading.Lock], key: str) -> threading.Lock:
             lock = threading.Lock()
             registry[key] = lock
         return lock
-
-
-def _normalize_em_diff(diff) -> list:
-    """东财 diff 在不同节点可能返回 list 或数字键 dict。"""
-    if not diff:
-        return []
-    if isinstance(diff, dict):
-        return list(diff.values())
-    if isinstance(diff, list):
-        return diff
-    return []
 
 
 def _fetch_em_industries() -> dict:
@@ -209,11 +199,12 @@ def _fetch_concept_catalog() -> pd.DataFrame:
     try:
         import adata
 
-        frame = shared(adata.stock.info.all_concept_code_ths)
+        with force_direct_http():
+            frame = shared(adata.stock.info.all_concept_code_ths)
     except Exception:
         return pd.DataFrame()
     if (
-        frame is None
+        not isinstance(frame, pd.DataFrame)
         or frame.empty
         or not {"name", "index_code"}.issubset(frame.columns)
     ):
@@ -259,10 +250,11 @@ def _concept_constituents_frame(index_code: str) -> pd.DataFrame:
         try:
             import adata
 
-            df = shared(adata.stock.info.concept_constituent_ths, index_code=key)
+            with force_direct_http(fail_on_limit=True):
+                df = shared(adata.stock.info.concept_constituent_ths, index_code=key)
         except Exception:
             return pd.DataFrame()
-        if df is None or df.empty or "stock_code" not in df.columns:
+        if not isinstance(df, pd.DataFrame) or df.empty or "stock_code" not in df.columns:
             return pd.DataFrame()
         codes = {str(c).strip() for c in df["stock_code"].tolist() if str(c).strip()}
         if not codes:

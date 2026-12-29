@@ -14,6 +14,7 @@ import adata
 import pandas as pd
 import requests
 
+from stocks import daily_kline
 from stocks.review_data import shared
 from stocks.quote import clean_numeric, parse_date_series
 from stocks.util import env_int, finite_float, fmt_chg, force_direct_http, recent_date
@@ -845,6 +846,17 @@ def _bar_missing_ohl(row) -> bool:
     return any(finite_float(row.get(col)) is None for col in ("open", "high", "low"))
 
 
+def _history_meta(frame: pd.DataFrame) -> dict:
+    amount = finite_float(frame.iloc[-1].get("amount")) if not frame.empty else None
+    return {
+        "as_of": frame_last_date(frame),
+        "change_source": frame.attrs.get("source", CHANGE_SOURCE_ADATA),
+        "patched": False,
+        "ohl_patched": False,
+        "volume_status": "historical" if amount is not None and amount > 0 else "missing",
+    }
+
+
 def ensure_etf_as_of(
     frame: pd.DataFrame,
     fund_code: str,
@@ -855,29 +867,13 @@ def ensure_etf_as_of(
     仅用同日东财快照补齐。目标日已有 K 线但缺 OHL 时，只回填开高低。
     返回 (frame, meta)：as_of / change_source / patched / ohl_patched。
     """
-    if frame is not None and not frame.empty:
+    if frame is None:
+        frame = pd.DataFrame(columns=_EMPTY_COLS)
+    if not frame.empty:
         dates = frame["trade_date"].astype(str).str[:10]
         frame = frame.loc[dates <= target_as_of].reset_index(drop=True)
 
-    historical_amount = (
-        finite_float(frame.iloc[-1].get("amount"))
-        if frame is not None and not frame.empty
-        else None
-    )
-    meta = {
-        "as_of": frame_last_date(frame),
-        "change_source": CHANGE_SOURCE_ADATA,
-        "patched": False,
-        "ohl_patched": False,
-        "volume_status": (
-            "historical"
-            if historical_amount is not None and historical_amount > 0
-            else "missing"
-        ),
-    }
-    if frame is None or frame.empty:
-        return frame if frame is not None else pd.DataFrame(columns=_EMPTY_COLS), meta
-
+    meta = _history_meta(frame)
     last = meta["as_of"]
     if last is None or last > target_as_of:
         return frame, meta
@@ -981,7 +977,13 @@ def ensure_etf_as_of(
 
 
 def fetch_etf_frame(fund_code: str, start_date: str) -> pd.DataFrame:
-    empty = pd.DataFrame(columns=_EMPTY_COLS)
+    try:
+        frame = daily_kline.fetch_daily(daily_kline.market_key(fund_code), start_date)
+        frame = _normalize_etf_frame(frame, start_date)
+        if not frame.empty:
+            return frame
+    except Exception:
+        pass
     try:
         with force_direct_http(fail_on_limit=True):
             df = adata.fund.market.get_market_etf(
@@ -989,7 +991,7 @@ def fetch_etf_frame(fund_code: str, start_date: str) -> pd.DataFrame:
             )
         return _normalize_etf_frame(df, start_date)
     except Exception:
-        return empty
+        return pd.DataFrame(columns=_EMPTY_COLS)
 
 
 def _frame_ohlc_series(frame: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
@@ -1062,13 +1064,7 @@ def analyze_one(
         row["ohl_patched"] = bool(asof_meta.get("ohl_patched"))
         row["volume_status"] = asof_meta.get("volume_status") or "missing"
     else:
-        row["as_of"] = frame_last_date(frame)
-        latest_amount = finite_float(frame.iloc[-1].get("amount"))
-        row["volume_status"] = (
-            "historical"
-            if latest_amount is not None and latest_amount > 0
-            else "missing"
-        )
+        row.update(_history_meta(frame))
 
     close, amount = _frame_ohlc_series(frame)
     result = classify_etf(close, amount, bench_close)

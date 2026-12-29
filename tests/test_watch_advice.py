@@ -4,7 +4,7 @@ from unittest import mock
 
 import pandas as pd
 
-from stocks import watch_advice
+from stocks import daily_kline, review_charts, watch_advice
 
 
 def _fake_ohlcv(n: int = 80) -> pd.DataFrame:
@@ -104,7 +104,44 @@ class TestWatchAdviceHelpers(unittest.TestCase):
 
         self.assertEqual(scores, {"有效": 1.0})
 
-    def test_fetch_tech_prefers_akshare(self):
+    def test_tencent_qfq_reaches_tech_and_chart_with_its_source(self):
+        bars = _fake_ohlcv()
+        rows = bars[["trade_date", "open", "close", "high", "low", "volume"]].values.tolist()
+        with (
+            mock.patch.object(daily_kline, "_session") as session,
+            mock.patch("akshare.stock_zh_a_daily", return_value=bars) as ak,
+            mock.patch.object(review_charts, "_get_json") as chart_fallback,
+        ):
+            session.return_value.get.return_value.json.return_value = {"data": {"sh600000": {"qfqday": rows}}}
+            snap, err = watch_advice._fetch_tech_for_code("600000", start="2025-01-01")
+            chart = review_charts.fetch_daily("600000.SH", bars.iloc[-1]["trade_date"])
+
+        ak.assert_not_called()
+        chart_fallback.assert_not_called()
+        self.assertIsNone(err)
+        self.assertEqual(snap["source"], "tencent")
+        self.assertEqual(chart["source"], "腾讯 · 前复权")
+        self.assertAlmostEqual(chart["bars"][-1]["close"], snap["close"], places=3)
+
+    def test_unadjusted_daily_bars_fall_back_to_akshare_qfq(self):
+        bars = _fake_ohlcv()
+        raw = [[day, 20, 20, 21, 19, 100] for day in bars["trade_date"]]
+        with (
+            mock.patch.object(daily_kline, "_session") as session,
+            mock.patch("akshare.stock_zh_a_daily", return_value=bars) as ak,
+        ):
+            session.return_value.get.return_value.json.return_value = {"data": {"sh600000": {"day": raw}}}
+            snap, err = watch_advice._fetch_tech_for_code("600000", start="2025-01-01")
+
+        session.return_value.get.assert_called_once()
+        self.assertIn("web.ifzq.gtimg.cn", session.return_value.get.call_args.args[0])
+        ak.assert_called_once()
+        self.assertEqual(ak.call_args.kwargs["adjust"], "qfq")
+        self.assertIsNone(err)
+        self.assertEqual(snap["source"], "akshare")
+        self.assertAlmostEqual(snap["close"], bars.iloc[-1]["close"])
+
+    def test_akshare_bars_do_not_require_local_fallback(self):
         fake = _fake_ohlcv(80)
         with mock.patch(
             "stocks.watch_advice._fetch_kline_akshare", return_value=fake

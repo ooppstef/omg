@@ -3,11 +3,11 @@ import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 
-from stocks import ths_quotes
+from stocks import index_daily, ths_quotes
 from stocks.ana import concept_history
 from stocks.review_data import shared
 from stocks.universe import A_SHARE_CODE_PREFIXES, market_prefix
-from stocks.util import env_int, finite_float, recent_date
+from stocks.util import env_int, finite_float, force_direct_http, recent_date
 
 # 常量配置
 WARM_THRESH = 50
@@ -491,30 +491,11 @@ def classify(*, pull, warm, gate, was_strong):
 def _get_benchmark(start_date, lookback_days=None):
     """获取沪深300基准涨跌幅。"""
     try:
-        df = shared(adata.stock.market.get_market_index, index_code="000300", start_date=start_date)
+        series = shared(index_daily.fetch_index_close, "000300", start_date)
+        return index_daily.change_map(series, lookback_days)
     except Exception as e:
         print(f"获取沪深300基准失败: {e}")
         return {}
-    if df is None or df.empty:
-        return {}
-    df = df.copy()
-    if not {"trade_date", "change_pct"}.issubset(df.columns):
-        return {}
-    parsed_dates = pd.to_datetime(
-        df["trade_date"], errors="coerce", format="mixed"
-    )
-    df = df.loc[parsed_dates.notna()].copy()
-    df["trade_date"] = parsed_dates.loc[
-        parsed_dates.notna()
-    ].dt.strftime("%Y-%m-%d")
-    df["change_pct"] = pd.to_numeric(df["change_pct"], errors="coerce")
-    df = df.replace([math.inf, -math.inf], pd.NA).dropna(
-        subset=["change_pct"]
-    )
-    df = df.sort_values("trade_date")
-    if lookback_days:
-        df = df.tail(lookback_days)
-    return dict(zip(df["trade_date"], df["change_pct"]))
 
 
 def _fetch_concepts(all_concepts, start_date):
@@ -592,11 +573,12 @@ def _get_stock_perf(stock_codes):
 def _fetch_stocks(code, top_n, expected_date=None):
     """获取单个概念的成分股确认信息。"""
     try:
-        df = shared(adata.stock.info.concept_constituent_ths, index_code=code)
+        with force_direct_http(fail_on_limit=True):
+            df = shared(adata.stock.info.concept_constituent_ths, index_code=code)
     except Exception as e:
         print(f"获取成分股失败({code}): {e}")
         return stock_confirm(pd.DataFrame()), []
-    if df is None or df.empty:
+    if not isinstance(df, pd.DataFrame) or df.empty:
         return stock_confirm(pd.DataFrame()), []
 
     # 只保留沪深主板/创业板/科创板，排除ST
@@ -783,7 +765,8 @@ def analyze(days: int = 5, top_concepts: int = 10, top_stocks: int = 5):
     # 1. 概念池
     print("1. 获取全市场概念池...")
     try:
-        all_concepts = shared(adata.stock.info.all_concept_code_ths)
+        with force_direct_http():
+            all_concepts = shared(adata.stock.info.all_concept_code_ths)
     except Exception as e:
         print(f"获取概念池失败: {e}")
         return None

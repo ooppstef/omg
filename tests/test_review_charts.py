@@ -4,6 +4,8 @@ import unittest
 from datetime import date, timedelta
 from unittest.mock import patch
 
+import pandas as pd
+
 from stocks import review_charts, review_html
 
 
@@ -61,12 +63,12 @@ class TestReviewCharts(unittest.TestCase):
         with patch.object(review_charts, "_get_json", return_value=rows[:1] + [{"day": "2026-12-26 09:30:00"}]):
             self.assertIsNone(review_charts.fetch_intraday("159915.SZ"))
 
-    def test_fetch_daily_prefers_akshare_and_falls_back_to_sina_then_tencent(self):
-        ak_rows = [
+    def test_fetch_daily_prefers_adjusted_stock_bars_and_falls_back_to_sina_then_tencent(self):
+        ak_frame = pd.DataFrame([
             ("2026-12-24", 10, 10.5, 10.6, 9.9, 100, 1000),
             ("2026-12-25", 10.5, 11, 11.2, 10.4, 200, 2200),
-        ]
-        with patch.object(review_charts, "_akshare_daily_rows", return_value=ak_rows):
+        ], columns=["trade_date", "open", "close", "high", "low", "volume", "amount"])
+        with patch("stocks.watch_advice._fetch_kline_akshare", return_value=ak_frame):
             result = review_charts.fetch_daily("000795.SZ", "2026-12-25")
         self.assertEqual(result["source"], "新浪 · 前复权")
         self.assertEqual(len(result["bars"]), 2)
@@ -77,7 +79,7 @@ class TestReviewCharts(unittest.TestCase):
             {"day": "2026-12-25", "open": "10.5", "close": "11", "high": "11.2", "low": "10.4", "volume": "200"},
         ]
         tencent_rows = [["2026-12-25", "10.5", "11", "11.2", "10.4", "200"]]
-        with patch.object(review_charts, "_akshare_daily_rows", side_effect=RuntimeError("ak down")), \
+        with patch("stocks.watch_advice._fetch_kline_akshare", side_effect=RuntimeError("ak down")), \
                 patch.object(review_charts, "_get_json", side_effect=[
                     review_charts.requests.ConnectionError("sina down"),
                     {"data": {"sz000795": {"qfqday": tencent_rows}}},
@@ -86,7 +88,7 @@ class TestReviewCharts(unittest.TestCase):
         self.assertEqual(fallback["source"], "腾讯 · 前复权")
         self.assertEqual(fallback["bars"][0]["close"], 11.0)
         self.assertIn("web.ifzq.gtimg.cn", get_json.call_args.args[0])
-        with patch.object(review_charts, "_akshare_daily_rows", side_effect=RuntimeError("ak down")), \
+        with patch("stocks.watch_advice._fetch_kline_akshare", side_effect=RuntimeError("ak down")), \
                 patch.object(review_charts, "_get_json", return_value=sina_rows):
             sina_fallback = review_charts.fetch_daily("000795.SZ", "2026-12-25")
         self.assertEqual(sina_fallback["source"], "新浪 · 日线")
@@ -206,7 +208,7 @@ class TestReviewCharts(unittest.TestCase):
 
     def test_index_daily_does_not_fetch_the_bank_by_bare_code(self):
         rows = [{"day": "2026-12-25", "open": 3100, "close": 3200, "low": 3100, "high": 3200}]
-        with patch.object(review_charts, "_akshare_daily_rows", return_value=[]) as stock, \
+        with patch("stocks.watch_advice._fetch_kline_akshare", return_value=pd.DataFrame()) as stock, \
                 patch.object(review_charts, "_get_json", return_value=rows) as get_json:
             result = review_charts.fetch_daily("000001.SH")
         stock.assert_not_called()

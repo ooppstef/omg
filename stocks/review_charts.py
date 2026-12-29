@@ -111,7 +111,7 @@ def _sina_daily_rows(key):
     ]
 
 
-def _akshare_daily_rows(code, data_date=None):
+def _stock_daily_chart(code, data_date=None):
     from stocks import watch_advice
 
     try:
@@ -121,14 +121,19 @@ def _akshare_daily_rows(code, data_date=None):
     start = (anchor - timedelta(days=300)).isoformat()
     df = watch_advice._fetch_kline_akshare(code, start=start)
     if df is None or df.empty:
-        return []
-    return [
+        return None
+    rows = [
         (
             r["trade_date"], r["open"], r["close"], r["high"], r["low"],
             r.get("volume"), r.get("amount"),
         )
         for _, r in df.iterrows()
     ]
+    bars = _parse_daily_chart(rows, data_date)
+    if not bars:
+        return None
+    source = "腾讯 · 前复权" if df.attrs.get("source") == "tencent" else "新浪 · 前复权"
+    return {"bars": bars, "source": source}
 
 
 def fetch_daily(symbol: str, data_date=None):
@@ -139,9 +144,9 @@ def fetch_daily(symbol: str, data_date=None):
     if symbol not in review_checks.SH_INDEX_SYMBOLS:
         code = symbol.partition(".")[0]
         try:
-            bars = _parse_daily_chart(_akshare_daily_rows(code, data_date), data_date)
-            if bars:
-                return {"bars": bars, "source": "新浪 · 前复权"}
+            chart = _stock_daily_chart(code, data_date)
+            if chart:
+                return chart
         except Exception:
             pass
     try:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any, Optional
@@ -9,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from stocks.quote import normalize_em_diff as _normalize_em_diff
 from stocks.universe import A_SHARE_CODE_PREFIXES
 from stocks.util import finite_float
 
@@ -24,7 +26,9 @@ _TZ = ZoneInfo("Asia/Shanghai")
 
 # 与强势榜使用同一个东财 clist 首选主机。
 _EM_SPOT_URL = "https://push2delay2.eastmoney.com/api/qt/clist/get"
-_EM_SPOT_FIELDS = "f12,f14,f2,f3,f6,f8,f124"
+_EM_SPOT_FIELDS = "f12,f14,f2,f3,f6,f8,f100,f124"
+_PAGE_SIZE = 100
+_MAX_PAGES = 99
 _FS_SH = "m:1+t:2,m:1+t:23"
 _FS_SZ = "m:0+t:6,m:0+t:80"
 _FS_HS = f"{_FS_SZ},{_FS_SH}"
@@ -66,6 +70,7 @@ def filter_universe(df: pd.DataFrame) -> pd.DataFrame:
         "price": _first_col(frame, ("最新价", "price")),
         "amount": _first_col(frame, ("成交额", "amount")),
         "turnover": _first_col(frame, ("换手率", "turnover")),
+        "industry": _first_col(frame, ("所属行业", "industry", "f100")),
     }
     if not col["code"] or not col["change_pct"]:
         return pd.DataFrame()
@@ -91,6 +96,11 @@ def filter_universe(df: pd.DataFrame) -> pd.DataFrame:
                 pd.to_numeric(frame[col["turnover"]], errors="coerce")
                 if col["turnover"]
                 else float("nan")
+            ),
+            "industry": (
+                frame[col["industry"]].astype("string").str.strip()
+                if col["industry"]
+                else None
             ),
         }
     )
@@ -122,28 +132,16 @@ def _em_spot_session():
     return session
 
 
-def _normalize_em_diff(diff) -> list:
-    """东财 clist 的 diff 可能是 list，也可能是 {\"0\": {...}, ...}。"""
-    if not diff:
-        return []
-    if isinstance(diff, dict):
-        return list(diff.values())
-    if isinstance(diff, list):
-        return diff
-    return []
-
-
 def _fetch_em_spot_board(fs: str, *, session=None) -> pd.DataFrame:
     """分页拉取东财 clist 现货，返回统一列名 DataFrame。"""
     sess = session or _em_spot_session()
-    rows: list[dict] = []
-    expected_total: Optional[int] = None
-    for pn in range(1, 100):
+
+    def fetch_page(pn: int):
         resp = sess.get(
             _EM_SPOT_URL,
             params={
                 "pn": pn,
-                "pz": 100,
+                "pz": _PAGE_SIZE,
                 "po": 1,
                 "np": 1,
                 "fltt": 2,
@@ -156,35 +154,49 @@ def _fetch_em_spot_board(fs: str, *, session=None) -> pd.DataFrame:
         )
         resp.raise_for_status()
         data = (resp.json() or {}).get("data") or {}
-        if expected_total is None:
-            try:
-                expected_total = int(data.get("total"))
-            except (TypeError, ValueError):
-                expected_total = None
-        diff = _normalize_em_diff(data.get("diff"))
-        if not diff:
-            break
-        for item in diff:
-            if not isinstance(item, dict):
-                continue
-            rows.append(
-                {
-                    "代码": str(item.get("f12") or "").strip(),
-                    "名称": str(item.get("f14") or "").strip(),
-                    "最新价": item.get("f2"),
-                    "涨跌幅": item.get("f3"),
-                    "成交额": item.get("f6"),
-                    "换手率": item.get("f8"),
-                    "quote_ts": item.get("f124"),
-                }
-            )
-        if expected_total is not None and len(rows) >= expected_total:
-            break
-        if len(diff) < 100:
-            break
-    if expected_total is not None and len(rows) < expected_total:
-        raise ValueError(f"东财现货分页不完整: {len(rows)}/{expected_total}")
-    return pd.DataFrame(rows)
+        try:
+            total = int(data.get("total"))
+        except (TypeError, ValueError):
+            total = None
+        return _normalize_em_diff(data.get("diff")), total
+
+    try:
+        first, expected_total = fetch_page(1)
+        if not first:
+            return pd.DataFrame()
+        pages = [first]
+        if len(first) >= _PAGE_SIZE:
+            if expected_total is None:
+                for pn in range(2, _MAX_PAGES + 1):
+                    diff, _ = fetch_page(pn)
+                    pages.append(diff)
+                    if len(diff) < _PAGE_SIZE:
+                        break
+            elif expected_total > len(first):
+                total_pages = min(_MAX_PAGES, math.ceil(expected_total / _PAGE_SIZE))
+                with ThreadPoolExecutor(max_workers=min(4, total_pages - 1)) as pool:
+                    pages.extend(diff for diff, _ in pool.map(fetch_page, range(2, total_pages + 1)))
+        rows = [
+            {
+                "代码": str(item.get("f12") or "").strip(),
+                "名称": str(item.get("f14") or "").strip(),
+                "最新价": item.get("f2"),
+                "涨跌幅": item.get("f3"),
+                "成交额": item.get("f6"),
+                "换手率": item.get("f8"),
+                "所属行业": item.get("f100"),
+                "quote_ts": item.get("f124"),
+            }
+            for page in pages
+            for item in page
+            if isinstance(item, dict)
+        ]
+        if expected_total is not None and len(rows) < expected_total:
+            raise ValueError(f"东财现货分页不完整: {len(rows)}/{expected_total}")
+        return pd.DataFrame(rows)
+    finally:
+        if session is None:
+            sess.close()
 
 
 def _fetch_spot() -> pd.DataFrame:
@@ -217,14 +229,13 @@ def _fetch_spot() -> pd.DataFrame:
     )
 
 
-def _row_payload(
-    row: pd.Series,
-    *,
-    industry: Optional[str],
-    concepts: list[str],
-) -> dict[str, Any]:
+_MISSING_INDUSTRY = {"", "-", "—", "None", "nan"}
+
+
+def _row_payload(row: pd.Series) -> dict[str, Any]:
     amount = finite_float(row["amount"])
     turnover = finite_float(row["turnover"])
+    industry = row["industry"]
     return {
         "code": str(row["code"]),
         "name": str(row["name"]),
@@ -235,27 +246,36 @@ def _row_payload(
         "turnover": (
             turnover if turnover is not None and turnover >= 0 else None
         ),
-        "industry": industry,
-        "concepts": list(concepts),
+        "industry": None if pd.isna(industry) or industry in _MISSING_INDUSTRY else industry,
+        "concepts": [],
     }
 
 
 def _attach_tags(
     rows: list[dict[str, Any]],
-    industry_by_code: dict[str, Optional[str]],
-    concepts_by_code: dict[str, list[str]],
-) -> int:
-    """原地挂标签，返回 tag_miss 计数。"""
-    miss = 0
+    industry_by_code: Optional[dict[str, Optional[str]]],
+    concepts_by_code: Optional[dict[str, list[str]]],
+) -> None:
+    if industry_by_code is None:
+        industry_by_code = {row["code"]: row["industry"] for row in rows}
+        missing = {code for code, industry in industry_by_code.items() if industry is None}
+        if missing:
+            try:
+                industry_by_code.update(_live_industry_by_code(missing))
+            except Exception:
+                pass
+    if concepts_by_code is None:
+        needed = {row["code"] for row in rows}
+        try:
+            hot = _live_hot_concept_names()
+            concepts_by_code = _live_concepts_by_code(hot, needed)
+        except Exception:
+            concepts_by_code = {}
+
     for item in rows:
         code = item["code"]
-        industry = industry_by_code.get(code)
-        concepts = list(concepts_by_code.get(code) or [])[:MAX_CONCEPTS]
-        item["industry"] = industry
-        item["concepts"] = concepts
-        if industry is None and not concepts:
-            miss += 1
-    return miss
+        item["industry"] = industry_by_code.get(code)
+        item["concepts"] = list(concepts_by_code.get(code) or [])[:MAX_CONCEPTS]
 
 
 def _live_industry_by_code(needed: set[str]) -> dict[str, Optional[str]]:
@@ -301,7 +321,7 @@ def analyze(
 ) -> dict[str, Any]:
     """
     返回涨跌幅榜结构化结果。
-    filtered==0 或两侧皆空时 raise ValueError。
+    过滤后没有可排序标的时抛出 ValueError。
     """
     gainers_n = _validate_n("gainers", gainers, MAX_GAINERS)
     losers_n = _validate_n("losers", losers, MAX_LOSERS)
@@ -320,40 +340,14 @@ def analyze(
         by=["change_pct", "code"], ascending=[True, True], kind="mergesort"
     ).head(losers_n)
 
-    gainer_rows = [
-        _row_payload(row, industry=None, concepts=[]) for _, row in top.iterrows()
-    ]
-    loser_rows = [
-        _row_payload(row, industry=None, concepts=[]) for _, row in bottom.iterrows()
-    ]
-    if not gainer_rows and not loser_rows:
-        raise ValueError("涨跌幅榜两侧皆空")
-
-    needed = {r["code"] for r in gainer_rows} | {r["code"] for r in loser_rows}
-    if skip_tags:
-        tag_miss = len(gainer_rows) + len(loser_rows)
-    else:
-        try:
-            ind = (
-                industry_by_code
-                if industry_by_code is not None
-                else _live_industry_by_code(needed)
-            )
-        except Exception:
-            ind = {code: None for code in needed}
-        try:
-            if concepts_by_code is not None:
-                cons = concepts_by_code
-            else:
-                hot = _live_hot_concept_names()
-                cons = _live_concepts_by_code(hot, needed)
-        except Exception:
-            cons = {code: [] for code in needed}
-        tag_miss = _attach_tags(gainer_rows, ind, cons)
-        tag_miss += _attach_tags(loser_rows, ind, cons)
-
-    observed_at = datetime.now(_TZ).isoformat(timespec="seconds")
+    gainer_rows = [_row_payload(row) for _, row in top.iterrows()]
+    loser_rows = [_row_payload(row) for _, row in bottom.iterrows()]
     rows = gainer_rows + loser_rows
+    if not skip_tags:
+        _attach_tags(rows, industry_by_code, concepts_by_code)
+
+    tag_miss = sum(row["industry"] is None and not row["concepts"] for row in rows)
+    observed_at = datetime.now(_TZ).isoformat(timespec="seconds")
     dates = sorted({row["trade_date"] for row in rows if row["trade_date"]})
     same_day = len(dates) == 1 and all(row["trade_date"] for row in rows)
     return {

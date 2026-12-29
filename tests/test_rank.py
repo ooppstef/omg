@@ -1,7 +1,7 @@
 """stocks.rank 单元测试（mock 现货，不打网络）。"""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 
@@ -86,8 +86,86 @@ class TestRankFilter(unittest.TestCase):
 
         self.assertEqual(list(out["code"]), ["302132"])
 
+    def test_spot_industry_is_used_without_lookup(self):
+        df = _spot_rows(
+            [
+                {
+                    "代码": "600000",
+                    "名称": "浦发银行",
+                    "涨跌幅": 1.2,
+                    "最新价": 10.0,
+                    "成交额": 1e8,
+                    "换手率": 1.0,
+                    "所属行业": "银行",
+                    "quote_ts": 1798445506,
+                },
+                {
+                    "代码": "000001",
+                    "名称": "平安银行",
+                    "涨跌幅": -1.0,
+                    "最新价": 12.0,
+                    "成交额": 1e8,
+                    "换手率": 1.0,
+                    "所属行业": "银行",
+                    "quote_ts": 1798445506,
+                },
+            ]
+        )
+
+        with patch.object(rank, "_live_industry_by_code") as lookup:
+            data = rank.analyze(
+                gainers=1,
+                losers=1,
+                spot_df=df,
+                concepts_by_code={"600000": [], "000001": []},
+            )
+
+        lookup.assert_not_called()
+        self.assertEqual(data["gainers"][0]["industry"], "银行")
+
 
 class TestRankAnalyze(unittest.TestCase):
+    def test_skip_tags_counts_only_rows_missing_spot_industry(self):
+        spot = _spot_rows([
+            {"code": "600000", "price": 10, "change_pct": 2, "f100": " 银行 "},
+            {"code": "000002", "price": 10, "change_pct": -1, "f100": "-"},
+        ])
+        with (
+            patch.object(rank, "_live_industry_by_code") as industry,
+            patch.object(rank, "_live_hot_concept_names") as hot,
+        ):
+            result = rank.analyze(gainers=1, losers=1, spot_df=spot, skip_tags=True)
+
+        industry.assert_not_called()
+        hot.assert_not_called()
+        self.assertEqual(result["gainers"][0]["industry"], "银行")
+        self.assertIsNone(result["losers"][0]["industry"])
+        self.assertEqual(result["meta"]["tag_miss"], 1)
+
+    def test_missing_industry_is_counted_for_object_and_nullable_columns(self):
+        spot = _spot_rows([
+            {"code": "600000", "price": 10, "change_pct": 2, "industry": "银行"},
+            {"code": "000002", "price": 9, "change_pct": -1, "industry": None},
+        ])
+        for frame in (spot, spot.convert_dtypes()):
+            with self.subTest(dtype=frame["industry"].dtype):
+                result = rank.analyze(gainers=1, losers=1, spot_df=frame, skip_tags=True)
+                self.assertIsNone(result["losers"][0]["industry"])
+                self.assertEqual(result["meta"]["tag_miss"], 1)
+
+    def test_missing_industry_lookup_failure_keeps_existing_tags(self):
+        spot = _spot_rows([
+            {"code": "600000", "price": 10, "change_pct": 2, "industry": "银行"},
+            {"code": "000002", "price": 10, "change_pct": -1, "industry": None},
+        ])
+        with patch.object(rank, "_live_industry_by_code", side_effect=TimeoutError) as lookup:
+            result = rank.analyze(gainers=1, losers=1, spot_df=spot, concepts_by_code={"000002": ["地产"]})
+
+        lookup.assert_called_once_with({"000002"})
+        self.assertEqual(result["gainers"][0]["industry"], "银行")
+        self.assertEqual(result["losers"][0]["concepts"], ["地产"])
+        self.assertEqual(result["meta"]["tag_miss"], 0)
+
     def _frame(self):
         rows = []
         for i in range(10):
@@ -409,6 +487,25 @@ class TestRankAnalyze(unittest.TestCase):
         out = rank._fetch_em_spot_board(rank._FS_SH, session=session)
         self.assertEqual(len(out), 100)
         self.assertEqual(session.calls, 1)
+
+    def test_spot_pagination_preserves_order_and_closes_owned_session(self):
+        def get(url, *, params, timeout):
+            start = (params["pn"] - 1) * params["pz"]
+            self.assertIn("f100", params["fields"].split(","))
+            rows = [{"f12": str(600000 + i), "f100": "银行"} for i in range(start, min(start + 100, 205))]
+            resp = Mock()
+            resp.json.return_value = {"data": {"total": 205, "diff": rows}}
+            return resp
+
+        with patch.object(rank, "_em_spot_session") as make_session:
+            session = make_session.return_value
+            session.get.side_effect = get
+            out = rank._fetch_em_spot_board(rank._FS_SH)
+
+        self.assertEqual(session.get.call_count, 3)
+        session.close.assert_called_once()
+        self.assertEqual(out["代码"].tolist(), [str(600000 + i) for i in range(205)])
+        self.assertEqual(out["所属行业"].unique().tolist(), ["银行"])
 
     def test_fetch_em_spot_board_rejects_incomplete_pagination(self):
         class FakeResp:

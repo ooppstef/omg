@@ -4,7 +4,7 @@ import pandas as pd
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from stocks.stock_models import StockCurrentPrice
 from stocks.industry_models import IndustryConcept
-from stocks import review_data
+from stocks import index_daily, review_data
 from stocks.review_data import shared
 from stocks.util import finite_float, force_direct_http, recent_date
 
@@ -96,17 +96,13 @@ def _calculate_strength_scores(excess_returns, amounts):
 def _get_benchmark_returns(start_date, days=10, verbose=True):
     """获取沪深300过去N天涨幅"""
     try:
-        df = shared(adata.stock.market.get_market_index, index_code="000300", start_date=start_date)
-        df = _normalize_trade_dates(df)
-        if df.empty:
-            return {}
-        df = df.tail(days)
-        result = {}
-        for trade_date, change_pct in zip(df["trade_date"], df["change_pct"]):
-            value = _finite_float(change_pct)
-            if value is not None:
-                result[str(trade_date)[:10]] = value
-        return result
+        series = shared(index_daily.fetch_index_close, "000300", start_date)
+        result = index_daily.change_map(series, days)
+        return {
+            day: value
+            for day, value in result.items()
+            if _finite_float(value) is not None
+        }
     except Exception as e:
         if verbose:
             print(f"获取沪深300基准失败: {e}")
@@ -140,7 +136,8 @@ def concept_strength_top10(days=10, top=10, print_result=True, exclude=None):
     # 获取概念列表和基准
     if print_result:
         print("获取概念列表...")
-    concept_df = shared(adata.stock.info.all_concept_code_ths)
+    with force_direct_http():
+        concept_df = shared(adata.stock.info.all_concept_code_ths)
     if concept_df is None or concept_df.empty:
         if print_result:
             print("获取概念列表失败")
