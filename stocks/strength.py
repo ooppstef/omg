@@ -391,7 +391,9 @@ def _em_page(
     raise RuntimeError(f"东财 clist 拉取失败(fs={fs} pn={pn}): {last_error}")
 
 
-def _paged_rows(fs: str, *, fields: str, fid: str = "f12", max_pages: int) -> list:
+def _paged_rows(
+    fs: str, *, fields: str, fid: str = "f12", max_pages: int, require_complete: bool = False,
+) -> list:
     """按代码分页枚举全部行（按代码去重；到 total 或页数上限即停）。"""
     rows: list = []
     seen: set = set()
@@ -415,6 +417,8 @@ def _paged_rows(fs: str, *, fields: str, fid: str = "f12", max_pages: int) -> li
             break
         if len(page) < _PAGE_SIZE:
             break
+    if require_complete and expected_total != len(seen):
+        raise ValueError(f"板块成员不完整 {fs}，取得 {len(seen)}，应有 {expected_total}")
     return rows
 
 

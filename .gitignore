@@ -28,5 +28,6 @@ stocks/stocks.db
 stocks/stocks.last_check
 
 # 本地工具产物
+/.codex/config.toml
 .omo/
 output/

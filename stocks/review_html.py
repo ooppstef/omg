@@ -3,7 +3,7 @@
 设计约定：
 - `stocks/templates/daily_review.html` 是固定外壳（CSS/JS），只留 `{{TITLE}}` 与 `{{BODY}}`。
 - `BODY` 必须包含 8 个 section：conclusion / market / themes / rank / strength /
-  watch / bottom / board，且自带 masthead、toc、main。
+  watch / bottom / board，可选最后一个 `insight`（洞察），且自带 masthead、toc、main。
 - 没有 body 时，可把 Markdown 复盘转换成简化版 HTML（omg chat 兜底）。
 """
 
@@ -31,6 +31,8 @@ SECTION_IDS = (
     "bottom",
     "board",
 )
+OPTIONAL_SECTION_IDS = ("insight",)
+ALL_SECTION_IDS = SECTION_IDS + OPTIONAL_SECTION_IDS
 SECTION_TITLES = {
     "conclusion": "结论",
     "market": "市场",
@@ -40,6 +42,7 @@ SECTION_TITLES = {
     "watch": "自选股",
     "bottom": "启动与关注",
     "board": "下一交易日",
+    "insight": "洞察",
 }
 _TEMPLATE = Path(__file__).with_name("templates") / "daily_review.html"
 _SECTION_RE = re.compile(
@@ -278,6 +281,8 @@ def markdown_to_html(markdown: str) -> str:
 
 def _section_for_heading(heading: str) -> str:
     text = heading.strip()
+    if "洞察" in text:
+        return "insight"
     if "结论" in text:
         return "conclusion"
     if "依据" in text or "盘面" in text or "市场" in text:
@@ -296,16 +301,18 @@ def _section_for_heading(heading: str) -> str:
         return "bottom"
     if "风险" in text or "操作" in text or "关注" in text:
         return "board"
+    if "退潮" in text:
+        return "insight"
     return "conclusion"
 
 
 def split_markdown_sections(markdown: str) -> dict[str, str]:
-    """按 `## 标题` 把 Markdown 拆到固定 8 section；未命中的内容归结论。
+    """按 `## 标题` 把 Markdown 拆到固定 section；未命中的内容归结论。
 
     每个 section 的第一个标题由固定版式的 h2 承担，不再重复输出；同一
     section 的后续标题（如「推荐关注」「操作建议」）保留为子标题。
     """
-    sections: dict[str, list[str]] = {section: [] for section in SECTION_IDS}
+    sections: dict[str, list[str]] = {section: [] for section in ALL_SECTION_IDS}
     seen: set[str] = set()
     current: str | None = "conclusion"
     for line in (markdown or "").replace("\r\n", "\n").split("\n"):
@@ -357,8 +364,10 @@ def render_markdown(markdown: str, *, title: str, data_date: str | date, limit_u
     parts = split_markdown_sections(markdown)
     sections: list[str] = []
     visible = []
-    for index, section in enumerate(SECTION_IDS, start=1):
+    for index, section in enumerate(ALL_SECTION_IDS, start=1):
         content = markdown_to_html(parts[section])
+        if not content and section in OPTIONAL_SECTION_IDS:
+            continue
         if not content and not (section == "rank" and limit_up):
             sections.append(f'<section id="{section}" hidden></section>')
             continue
