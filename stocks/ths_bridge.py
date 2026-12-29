@@ -103,6 +103,28 @@ def _fetch(payload: dict[str, Any]) -> dict[str, Any]:
     return {"groups": _serialize_groups(groups)}
 
 
+def _reorder_self_stocks(cookies, operation):
+    if operation["group"] != _ths_module("config").SELF_STOCK_GROUP_ID:
+        raise ValueError("仅支持调整「我的自选」顺序")
+    v1 = _ths_module("selfstock_v1")
+    market_abbr = _ths_module("constant").market_abbr
+    # 整表写入前核对工作台使用的 v2 和带版本的 v1，保留云端原始市场码。
+    _, visible = _ths_module("selfstock_v2").download_self_stocks_v2(cookies)
+    current = v1.download_self_stocks_v1(cookies)
+    if not current.version.isdigit() or current.items != visible:
+        raise ValueError("未能核对同花顺自选列表及版本，请同步自选后重试")
+    entries = {
+        _symbol(item.code, market_abbr(item.market_type)).upper(): item
+        for item in current.items
+    }
+    if len(entries) != len(current.items) or list(entries) != operation.get("previous"):
+        raise ValueError("同花顺自选列表已变化，请同步自选后重新排序")
+    symbols = operation["symbols"]
+    if len(symbols) != len(entries) or set(symbols) != entries.keys():
+        raise ValueError("排序不能增删或替换股票")
+    v1.modify_self_stocks_v1(cookies, [entries[s] for s in symbols], current.version)
+
+
 def _push(payload: dict[str, Any]) -> dict[str, Any]:
     cookies = payload.get("cookies")
     operations = payload.get("operations")
@@ -146,6 +168,8 @@ def _push(payload: dict[str, Any]) -> dict[str, Any]:
             elif action == "remove_items":
                 for symbol in symbols:
                     portfolio.remove_item(group, symbol)
+            elif action == "reorder_items":
+                _reorder_self_stocks(cookies, operation)
             else:
                 raise ValueError(f"不支持的分组操作: {action}")
         groups = portfolio.get_all_groups(include_self_stocks=True)

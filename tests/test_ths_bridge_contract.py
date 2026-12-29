@@ -86,6 +86,36 @@ class TestTHSBridgeContract(unittest.TestCase):
                 for group in groups:
                     self.assertEqual(group["symbols"].count("600519.SH"), 1)
 
+    def test_reorder_preserves_market_pairs_and_writes_one_versioned_list(self):
+        previous = ["000001.ZS", "000001.SZ", "510300.SHETF"]
+        symbols = [previous[1], previous[2], previous[0]]
+        result = self.push([{
+            "type": "reorder_items", "group": "__selfstock__", "previous": previous, "symbols": symbols,
+        }])
+        self.assertTrue(result["response"]["ok"], result)
+        write, = result["writes"]
+        self.assertEqual(write["path"], "/optdata/selfstock/open/api/v1/modify")
+        self.assertEqual(write["params"]["version"], ["1"])
+        self.assertEqual(write["params"]["selfstock"], ["000001|510300|000001,33|20|48"])
+        groups = {g["id"]: g["symbols"] for g in result["response"]["data"]["groups"]}
+        self.assertEqual(groups, {"__selfstock__": symbols, "0_1": previous})
+
+    def test_reorder_rejects_stale_order_or_incomplete_data_and_never_replays(self):
+        previous = ["000001.ZS", "000001.SZ", "510300.SHETF"]
+        op = {"type": "reorder_items", "group": "__selfstock__", "previous": previous,
+              "symbols": previous[::-1]}
+        for mode, changes in (
+            ("normal", {"previous": [previous[1], previous[0], previous[2]]}),
+            ("normal", {"symbols": previous[:-1]}),
+            ("normal", {"group": "0_1"}),
+            ("partial_v1", {}), ("no_version", {}), ("conflict", {}),
+        ):
+            with self.subTest(mode=mode, changes=changes):
+                result = self.push([{**op, **changes}], mode=mode)
+                self.assertFalse(result["response"]["ok"])
+                self.assertEqual(len(result["writes"]), 1 if mode == "conflict" else 0)
+                self.assertEqual(result["self_items"], result["groups"]["0_1"]["items"])
+
     def test_partial_failure_stops_remaining_writes_without_replay(self):
         result = self.push(
             [{"type": "add_items", "group": "0_1", "symbols": ["600519.SH", "300750.CYB", "600036.SH"]}],

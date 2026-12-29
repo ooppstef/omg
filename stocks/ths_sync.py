@@ -408,6 +408,12 @@ def _apply_operations(
     _save_watchlist(**data)
     result = _remote_call("push", settings, operations=list(operations))
     remote = _validate_groups(result.get("groups"), source="同花顺")
+    for op in operations:
+        if op["type"] == "reorder_items" and not any(
+            group["ths_id"] == op["group"] and group["symbols"] == op["symbols"]
+            for group in remote
+        ):
+            raise THSSyncError("同花顺未确认自选顺序，请同步自选后核对")
     return _save_remote_groups(data, remote, settings["account_key"])
 
 
@@ -457,6 +463,27 @@ def _editable_group(
     if not group.get("ths_id"):
         raise THSSyncError("分组尚未从同花顺刷新，请先刷新")
     return group
+
+
+def reorder_symbols(
+    group_id: str, previous: list[str], symbols: list[str]
+) -> list[dict[str, Any]]:
+    with _watchlist_lock():
+        data = _load_watchlist()
+        settings = _cloud_settings(data)
+        group = _editable_group(data, group_id)
+        if group["ths_id"] != SELF_STOCK_ID:
+            raise THSSyncError("仅支持调整「我的自选」顺序")
+        if previous != group["symbols"]:
+            raise THSSyncError("自选列表已变化，请同步自选后重新排序")
+        if sorted(symbols) != sorted(previous):
+            raise THSSyncError("排序不能增删或替换股票")
+        if symbols == previous:
+            return data["groups"]
+        return _apply_operations(data, settings, {
+            "type": "reorder_items", "group": SELF_STOCK_ID,
+            "previous": previous, "symbols": symbols,
+        })
 
 
 def add_symbols(group_id: str, symbols: list[str]) -> list[dict[str, Any]]:

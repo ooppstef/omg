@@ -19,6 +19,7 @@
     sync:"M3 7h17l-4-4M21 17H4l4 4",
     groups:"M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM8 13l3 3 5-5",
     more:"M4 12h.7M11.7 12h.7M19.3 12h.7",
+    grip:"M8 5h.1M16 5h.1M8 12h.1M16 12h.1M8 19h.1M16 19h.1",
     info:"M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 11v5m0-9v.2",
     trash:"M3 6h18M6 6l1 15h10l1-15M10 6V3h4v3M10 10v7m4-7v7",
     folder:"M3 6a2 2 0 0 1 2-2h5l2.5 3H19a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
@@ -30,7 +31,7 @@
   function draw(node, name, size = 17) {
     node.innerHTML = '<svg aria-hidden="true" width="' + size + '" height="' + size +
       '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' +
-      (name === "more" ? 3.4 : 1.75) + '" stroke-linecap="round" stroke-linejoin="round"><path d="' + paths[name] + '"/></svg>';
+      (name === "more" || name === "grip" ? 3.4 : 1.75) + '" stroke-linecap="round" stroke-linejoin="round"><path d="' + paths[name] + '"/></svg>';
     return node;
   }
 
@@ -43,6 +44,9 @@
   const cloudReady = () => !state.syncing && state.status.configured && !state.status.cache_stale;
   const editable = item => !!item?.ths_id && !item.readonly && cloudReady();
   const canEdit = item => !state.busy && editable(item);
+  const hasOrder = g => g?.ths_id === "__selfstock__" && !g.readonly && g.symbols.length > 1;
+  const manualOrder = () => !state.sort && !$("#stock-search").value.trim();
+  const canReorder = g => hasOrder(g) && canEdit(g) && manualOrder();
   const groupPath = (item, action = "") => "/api/groups/" + encodeURIComponent(item.id) + action;
   const indexes = ["000001.ZS", "399001.ZS", "399006.ZS"];
   const stockName = symbol => state.quotes[symbol]?.name || state.catalog[symbol]?.[0] || "";
@@ -150,13 +154,19 @@
     const canGroup = state.groups.some(canEdit);
     $("#stock-rows").querySelectorAll(".remove-symbol").forEach(b => b.disabled = !writable);
     $("#stock-rows").querySelectorAll(".edit-groups").forEach(b => b.disabled = !canGroup);
+    const reorder = canReorder(g);
+    $("#stock-rows").querySelectorAll(".order-handle").forEach(b => b.disabled = !reorder);
     all("tbody input").forEach(b => b.disabled = state.busy);
   }
 
-  function apply(data, id = state.id) {
+  function updateGroups(data) {
     state.groups = data.groups.filter(g => g.ths_id);
     state.status = data.status;
     renderStatus();
+  }
+
+  function apply(data, id = state.id) {
+    updateGroups(data);
     select(state.groups.find(g => g.id === id)?.id || state.groups[0]?.id);
   }
 
@@ -451,7 +461,109 @@
     $("#select-all").indeterminate = n > 0 && n < visible;
   }
 
-  function rowFor(symbol, canChangeGroups, canRemove) {
+  async function moveStock(symbol, to, keyboard = false) {
+    const g = group();
+    if (!canReorder(g)) return;
+    const previous = g.symbols;
+    const from = previous.indexOf(symbol);
+    if (from === to || from < 0 || to < 0 || to >= previous.length) return;
+    const symbols = previous.slice();
+    symbols.splice(from, 1);
+    symbols.splice(to, 0, symbol);
+    await mutate(async () => {
+      g.symbols = symbols;
+      renderStocks();
+      $("#status-text").textContent = "正在同步自选顺序…";
+      try {
+        const data = await api(groupPath(g, "/order"), "PUT", {previous, symbols});
+        updateGroups(data);
+        toast("自选顺序已同步到同花顺");
+      } catch (error) {
+        g.symbols = previous;
+        renderStocks();
+        error.status = {...(error.status || state.status), cache_stale: true};
+        throw error;
+      }
+    });
+    if (keyboard) $("#stock-rows").querySelectorAll(".order-handle")[to]?.focus();
+  }
+
+  let drag = null;
+  function clearDrag() {
+    if (!drag) return;
+    window.cancelAnimationFrame(drag.frame);
+    drag.row.classList.toggle("dragging", false);
+    drag.target?.removeAttribute("data-drop");
+    drag = null;
+  }
+
+  function previewDrop(event) {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    window.cancelAnimationFrame(drag.frame);
+    const {clientX: x, clientY: y} = event;
+    // 避免在可视区域边缘轻触手柄时误触发滚动和云端排序。
+    if (!drag.moved && Math.abs(y - drag.startY) < 5) return;
+    drag.moved = true;
+    const wrap = $(".table-wrap");
+    const hit = document.elementFromPoint(x, y);
+    let target = hit?.closest("#stock-rows tr");
+    if (hit === wrap && y >= $("#stock-rows").getBoundingClientRect().bottom) {
+      target = $("#stock-rows").lastElementChild;
+    }
+    if (target !== drag.target) {
+      drag.target?.removeAttribute("data-drop");
+      drag.target = target;
+      if (target && target !== drag.row) {
+        target.dataset.drop = target.sectionRowIndex < drag.row.sectionRowIndex ? "before" : "after";
+      }
+    }
+    if (!target || event.type !== "pointermove") return;
+    // 长列表靠近可视区域边缘时持续滚动，表头固定在顶部。
+    const top = $(".table-wrap th").getBoundingClientRect().bottom;
+    const bottom = wrap.getBoundingClientRect().bottom;
+    const step = y < top + 26 ? -8 : y > bottom - 26 ? 8 : 0;
+    if (step) {
+      drag.frame = window.requestAnimationFrame(() => {
+        const before = wrap.scrollTop;
+        wrap.scrollTop += step;
+        if (wrap.scrollTop !== before) previewDrop(event);
+      });
+    }
+  }
+
+  function finishDrag(event) {
+    if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+    const drop = event?.type === "pointerup";
+    if (drop) previewDrop(event);
+    const {symbol, row, target} = drag;
+    clearDrag();
+    if (drop && target && target !== row) return moveStock(symbol, target.sectionRowIndex);
+    renderStocks();
+  }
+
+  function orderHandle(symbol, row, enabled) {
+    const handle = draw(el("button", "order-handle"), "grip", 16);
+    handle.disabled = !enabled;
+    handle.title = manualOrder() ? "拖动或用上下方向键调整顺序，自动同步到同花顺" : "清空搜索并取消列排序后可拖动";
+    handle.setAttribute("aria-label", "调整 " + label(symbol) + " 的自选顺序");
+    handle.setAttribute("aria-keyshortcuts", "ArrowUp ArrowDown");
+    handle.addEventListener("pointerdown", event => {
+      if (drag || event.button !== 0 || !event.isPrimary || !canReorder(group())) return;
+      event.preventDefault();
+      $("#stock-rows").setPointerCapture(event.pointerId);
+      drag = {symbol, row, pointerId: event.pointerId, startY: event.clientY};
+      row.classList.toggle("dragging", true);
+    });
+    handle.addEventListener("keydown", event => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      event.preventDefault();
+      if (event.repeat || drag) return;
+      return moveStock(symbol, row.sectionRowIndex + (event.key === "ArrowUp" ? -1 : 1), true);
+    });
+    return handle;
+  }
+
+  function rowFor(symbol, canChangeGroups, canRemove, reorder) {
     const q = state.quotes[symbol] || {};
     const cls = tone(q.pct), precision = digits(symbol);
     const chosen = state.selected.has(symbol);
@@ -468,6 +580,7 @@
       row.classList.toggle("selected", check.checked);
       selection();
     });
+    if (reorder !== null) checkCell.append(orderHandle(symbol, row, reorder));
     checkCell.append(check);
 
     const identity = el("td", "identity");
@@ -499,6 +612,9 @@
 
   function renderStocks() {
     const g = group();
+    // 行情和证券目录可能在拖动途中返回，保留当前行，松手时再重绘。
+    if (drag && canReorder(g)) return;
+    clearDrag();
     const symbols = g?.symbols || [];
     const visible = visibleSymbols();
     $("#current-group-name").textContent = g?.name || "自选股";
@@ -512,7 +628,8 @@
     visibleCharts.disconnect();
     const canChangeGroups = state.groups.some(canEdit);
     const canRemove = canEdit(g);
-    $("#stock-rows").replaceChildren(...visible.map(symbol => rowFor(symbol, canChangeGroups, canRemove)));
+    const reorder = hasOrder(g) ? canReorder(g) : null;
+    $("#stock-rows").replaceChildren(...visible.map(symbol => rowFor(symbol, canChangeGroups, canRemove, reorder)));
     selection();
     $("#empty-state").hidden = visible.length > 0;
     if (!visible.length) {
@@ -906,6 +1023,10 @@
     on("#show-add", "click", showAdd);
     on("#stock-symbols", "input", candidates);
     on("#stock-form", "submit", addSymbols);
+    on("#stock-rows", "pointermove", previewDrop);
+    on("#stock-rows", "pointerup", finishDrag);
+    on("#stock-rows", "pointercancel", finishDrag);
+    on("#stock-rows", "lostpointercapture", finishDrag);
     on("#stock-search", "input", () => {
       state.selected.clear();
       $(".table-wrap").scrollTop = 0;
@@ -938,6 +1059,7 @@
     });
     document.addEventListener("keydown", event => {
       if (event.key === "Escape") {
+        finishDrag();
         if ($("#add-dialog").open) $("#add-dialog").close();
         $("#group-actions").hidden = true;
         drawer(false);

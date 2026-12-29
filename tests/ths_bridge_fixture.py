@@ -97,6 +97,14 @@ def run():
                 request,
                 {"errorCode": 0, "result": [{"code": code, "marketid": market} for code, market in self_items]},
             )
+        if url.path == "/optdata/selfstock/open/api/v1/query":
+            items = self_items[:-1] if mode == "partial_v1" else self_items
+            codes, markets = zip(*items)
+            return response(request, {"status_code": 0, "data": {
+                "version": "" if mode == "no_version" else version,
+                "selfstock": "|".join(codes) + "|," + "|".join(markets) + "|",
+                "num": len(items),
+            }})
 
         supported_writes = {
             "/optdata/selfgroup/open/api/group/v1/add",
@@ -104,6 +112,7 @@ def run():
             "/optdata/selfgroup/open/api/content/v1/add",
             "/optdata/selfgroup/open/api/content/v1/delete",
             "/newcircle/group/modifySelfStock/",
+            "/optdata/selfstock/open/api/v1/modify",
         }
         if url.path not in supported_writes:
             raise AssertionError(f"未预期的接口：{url.path}")
@@ -124,6 +133,8 @@ def run():
             )
         if body:
             assert body["version"] == [str(version)]
+        if mode == "conflict":
+            return response(request, {"status_code": 1, "status_msg": "版本冲突"})
         version += 1
         result = {"version": version}
         if url.path.endswith("/group/v1/add"):
@@ -131,6 +142,10 @@ def run():
             result["group_id"] = "0_2"
         elif url.path.endswith("/group/v1/delete"):
             del groups[body["ids"][0]]
+        elif url.path == "/optdata/selfstock/open/api/v1/modify":
+            codes, markets = body["selfstock"][0].split(",")
+            self_items[:] = [list(item) for item in zip(codes.split("|"), markets.split("|"), strict=True)]
+            assert body["num"] == [str(len(self_items))]
         else:
             if url.path == "/newcircle/group/modifySelfStock/":
                 item = query["stockcode"][0].rsplit("_", 1)

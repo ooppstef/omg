@@ -466,6 +466,27 @@ class TestTHSSync(unittest.TestCase):
             ["600519.SH", "300750.SZ"],
         )
 
+    def test_reorder_requires_current_editable_self_group_and_exact_permutation(self):
+        previous = ["000001.ZS", "000001.SZ", "510300.SHETF"]
+        _seed_watchlist([
+            _local_group("own", "我的自选", previous, ths_id=ths_sync.SELF_STOCK_ID),
+            _local_group("other", "其他", previous, ths_id="0_1"),
+            _local_group("locked", "只读", previous, ths_id="1_1", readonly=True),
+        ])
+        with patch.object(ths_sync, "_remote_call") as remote:
+            for group_id, before, after in (
+                ("other", previous, previous[::-1]), ("locked", previous, previous[::-1]),
+                ("own", previous[::-1], previous), ("own", previous, previous[:-1]),
+                ("own", previous, previous[:2] + [previous[0]]),
+                ("own", previous, previous[:2] + ["510300.SH"]),
+            ):
+                with self.subTest(group_id=group_id, before=before, after=after):
+                    with self.assertRaises(ths_sync.THSSyncError):
+                        ths_sync.reorder_symbols(group_id, before, after)
+            self.assertEqual(ths_sync.reorder_symbols("own", previous, previous), ths_sync.list_groups())
+        remote.assert_not_called()
+        self.assertFalse(ths_sync.get_status()["cache_stale"])
+
     def test_remove_symbols_writes_remove_items_immediately(self):
         _seed_watchlist(
             [
@@ -1074,6 +1095,40 @@ class TestTHSWeb(unittest.TestCase):
                     self.assertFalse(response.get_json()["ok"])
         add.assert_not_called()
         remove.assert_not_called()
+
+    def test_order_endpoint_confirms_exact_order_before_enabling_more_writes(self):
+        previous = ["000001.ZS", "000001.SZ", "510300.SHETF"]
+        symbols = previous[::-1]
+        own = _remote_group(ths_sync.SELF_STOCK_ID, "我的自选", previous)
+        changed = {**own, "symbols": symbols}
+        with (
+            patch.dict(os.environ, {"OMG_THS_COOKIES": "userid=sample"}),
+            patch.object(ths_sync, "_remote_call", side_effect=[
+                {"groups": [own]}, {"groups": [changed]}, {"groups": [changed]},
+            ]) as remote,
+        ):
+            path = f"/api/groups/{ths_sync.refresh()[0]['id']}/order"
+            body = {"previous": previous, "symbols": symbols}
+            self.assertEqual(self.client.put(path, json=body).status_code, 403)
+            for key in body:
+                invalid = self.client.put(path, headers=self.headers, json={**body, key: [1]})
+                self.assertEqual(invalid.status_code, 400)
+            response = self.client.put(path, headers=self.headers, json=body)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(remote.call_args.kwargs["operations"], [
+                {"type": "reorder_items", "group": ths_sync.SELF_STOCK_ID, **body},
+            ])
+            self.assertEqual(response.get_json()["data"]["groups"][0]["symbols"], symbols)
+            self.assertEqual(ths_sync.list_display_groups()[0]["symbols"], symbols)
+            # 同花顺仍返回刚才的顺序，不能把第二次排序报告为成功。
+            unconfirmed = self.client.put(
+                path, headers=self.headers, json={"previous": symbols, "symbols": previous},
+            )
+            self.assertEqual(unconfirmed.status_code, 400)
+            self.assertIn("未确认", unconfirmed.get_json()["error"])
+            self.assertTrue(unconfirmed.get_json()["status"]["cache_stale"])
+            self.assertEqual(ths_sync.list_groups()[0]["symbols"], symbols)
+            self.assertEqual(remote.call_count, 3)
 
     def test_api_counts_only_confirmed_additions_even_for_a_stale_tab(self):
         first = _remote_group("0_1", "观察", ["600519.SH"])

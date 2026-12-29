@@ -25,6 +25,7 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
       location: { hash },
       localStorage: { getItem() { return null; }, setItem() {} },
       setTimeout() {},
+      cancelAnimationFrame() {},
       confirm,
     },
     fetch: async (url, options) => {
@@ -32,7 +33,7 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
       if (url === "/api/market") return ok(market ? market() : null);
       if (url === "/api/catalog") return ok(catalog);
       if (url === "/api/etfs" || url.startsWith("/api/quotes?")) return ok({});
-      if (url === "/api/groups" && !options.method) return ok({ groups });
+      if (url === "/api/groups" && !options.method) return ok({ groups: structuredClone(groups) });
       if (initial && url === "/api/refresh" && options.method === "POST") {
         initial = false;
         return sync ? sync() : ok({ groups, status });
@@ -44,11 +45,97 @@ async function workbench({ status = ready, groups = [cloud, other], confirm = ()
   await new Promise(setImmediate);
   const find = (selector) => document.querySelector(selector);
   return {
-    find, calls,
+    find, calls, document,
     remove: () => find("#stock-rows").querySelectorAll(".remove-symbol")[0],
     select: (id) => find("#group-list").children.find((button) => button.dataset.groupId === id).fire("click"),
   };
 }
+
+const selfStocks = {
+  id: "ths:own", ths_id: "__selfstock__", name: "我的自选",
+  symbols: ["000001.ZS", "000001.SZ", "510300.SHETF"],
+};
+
+function startDrag(page, from, to, distance = (to - from) * 37) {
+  const rows = page.find("#stock-rows");
+  rows.children.forEach((row, index) => { row.sectionRowIndex = index; });
+  rows.setPointerCapture = () => {};
+  page.document.elementFromPoint = () => ({ closest: () => rows.children[to] });
+  page.find(".table-wrap").getBoundingClientRect = () => ({ bottom: 500 });
+  page.find(".table-wrap th").getBoundingClientRect = () => ({ bottom: 40 });
+  const pointer = { pointerId: 1, button: 0, isPrimary: true, clientY: 130, preventDefault() {} };
+  rows.querySelectorAll(".order-handle")[from].events.pointerdown({...pointer, clientY: pointer.clientY - distance});
+  rows.events.pointermove({ ...pointer, type: "pointermove" });
+  return (type = "pointerup") => rows.events[type]({ ...pointer, type });
+}
+
+test("拖动只在松手时提交一次顺序，提交期间不重放，保留市场和滚动位置", async () => {
+  let finish;
+  const page = await workbench({
+    groups: [selfStocks],
+    mutate: () => new Promise(resolve => { finish = resolve; }),
+  });
+  const rows = page.find("#stock-rows");
+  const symbols = ["000001.SZ", "510300.SHETF", "000001.ZS"];
+  page.find(".table-wrap").scrollTop = 125;
+  page.find("#show-add").fire("click");
+  page.find("#add-dialog").close();
+  const drop = startDrag(page, 0, 2);
+  // 延迟返回的 ETF 目录不能中断拖动。
+  await new Promise(setImmediate);
+  assert.equal(rows.children[2].dataset.drop, "after");
+  assert.equal(page.calls.length, 0);
+  const pending = drop();
+  await drop("lostpointercapture");
+  assert.ok(rows.querySelectorAll(".order-handle").every(b => b.disabled));
+  assert.equal(page.calls.length, 1);
+  const {url, options} = page.calls[0];
+  assert.equal(url, "/api/groups/ths%3Aown/order");
+  assert.equal(options.method, "PUT");
+  assert.deepEqual(JSON.parse(options.body), {previous: selfStocks.symbols, symbols});
+  finish(ok({groups: [{...selfStocks, symbols}], status: ready}));
+  await pending;
+  assert.equal(page.find(".table-wrap").scrollTop, 125);
+  assert.deepEqual(rows.querySelectorAll(".exchange").map(b => b.textContent), ["SZ", "SH", "ZS"]);
+  assert.match(page.find("#toast-region").children.at(-1).textContent, /已同步到同花顺/);
+});
+
+test("原位释放、取消拖动、搜索和自定义分组均不写入", async () => {
+  const page = await workbench({groups: [selfStocks, other]});
+  const handles = () => page.find("#stock-rows").querySelectorAll(".order-handle");
+  await startDrag(page, 0, 0)();
+  await startDrag(page, 0, 1, 1)();
+  await startDrag(page, 2, 0)("pointercancel");
+  const escape = startDrag(page, 1, 2);
+  page.document.events.keydown({key: "Escape"});
+  await escape();
+  page.find("#stock-search").value = "000001";
+  page.find("#stock-search").fire("input");
+  assert.equal(handles().length, 2);
+  assert.ok(handles().every(b => b.disabled));
+  await startDrag(page, 0, 1)();
+  page.select(other.id);
+  assert.equal(handles().length, 0);
+  assert.equal(page.calls.length, 0);
+});
+
+test("排序写入结果未知时回到原序并暂停编辑，重新同步后以云端为准", async () => {
+  const page = await workbench({
+    groups: [selfStocks],
+    mutate(url) {
+      if (url === "/api/refresh") return ok({groups: [selfStocks], status: ready});
+      throw new Error("连接中断");
+    },
+  });
+  const rows = page.find("#stock-rows");
+  await startDrag(page, 2, 0)();
+  assert.deepEqual(rows.querySelectorAll(".exchange").map(b => b.textContent), ["ZS", "SZ", "SH"]);
+  assert.equal(page.remove().disabled, true);
+  assert.equal(rows.querySelectorAll(".order-handle")[0].disabled, true);
+  assert.match(page.find("#toast-region").children.at(-1).textContent, /连接中断/);
+  await page.find("#refresh-button").fire("click");
+  assert.equal(rows.querySelectorAll(".order-handle")[0].disabled, false);
+});
 
 test("全市场概况独立于分组，手动刷新更新成交额，缺数据不保留旧值", async () => {
   const snapshot = { up: 4200, flat: 82, down: 987, as_of: "2026-12-21T14:59:00+08:00" };

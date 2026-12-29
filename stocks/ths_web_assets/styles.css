@@ -134,6 +134,18 @@ th[aria-sort=ascending] i::before,th[aria-sort=descending] i::after {opacity:1}
 th[aria-sort=ascending] i::after,th[aria-sort=descending] i::before {opacity:.18}
 th.range-col [data-icon] {margin-left:5px; vertical-align:-2px}
 .check-col {padding:0 9px 0 var(--outer); width:40px; text-align:center}
+.table-wrap:has(.order-handle) .check-col {text-align:right; padding-left:5px}
+.order-handle {
+  display:inline-flex; align-items:center; justify-content:center; vertical-align:middle;
+  width:26px; height:30px; margin-right:5px; border-radius:5px; color:var(--muted);
+  cursor:grab; touch-action:none; user-select:none;
+}
+.order-handle:enabled:is(:hover,:focus-visible) {background:var(--selected); color:var(--blue)}
+#stock-rows:has(.dragging) {cursor:grabbing; user-select:none}
+#stock-rows tr.dragging td {background:var(--selected)}
+tr.dragging .order-handle {color:var(--blue)}
+tr[data-drop="before"] td {box-shadow:inset 0 2px var(--blue)}
+tr[data-drop="after"] td {box-shadow:inset 0 -2px var(--blue)}
 .remove-col {padding:0 12px 0 6px; width:74px; text-align:center}
 .edit-groups,.remove-symbol {color:var(--muted); padding:6px; display:inline-flex; border-radius:6px; vertical-align:middle}
 .remove-symbol:hover:enabled {color:var(--up); background:color-mix(in srgb,var(--up) 10%,transparent)}
@@ -311,6 +323,7 @@ dialog footer {justify-content:flex-end; gap:8px; margin-top:19px}
   #market-time span {display:none}
   #connection-status {font-size:11px; margin-right:0; gap:5px}
   .check-col {width:30px; padding:0 4px 0 10px}
+  .order-handle {width:24px; height:40px; margin-right:3px}
   .identity {width:auto}
   .name-link {max-width:32vw; font-size:13px}
   td,th {padding-inline:5px}

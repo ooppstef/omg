@@ -26,8 +26,8 @@ def _json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _request_symbols() -> list[str]:
-    symbols = _json_body().get("symbols")
+def _request_symbols(key: str = "symbols") -> list[str]:
+    symbols = _json_body().get(key)
     if not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols):
         abort(400)
     return symbols
@@ -178,6 +178,12 @@ def create_app() -> Flask:
     @app.delete("/api/groups/<group_id>/symbols")
     def remove_symbols(group_id):
         return _groups_response(ths_sync.remove_symbols(group_id, _request_symbols()))
+
+    @app.put("/api/groups/<group_id>/order")
+    def reorder_symbols(group_id):
+        return _groups_response(
+            ths_sync.reorder_symbols(group_id, _request_symbols("previous"), _request_symbols())
+        )
 
     @app.patch("/api/symbols/<symbol>/groups")
     def update_symbol_groups(symbol):
