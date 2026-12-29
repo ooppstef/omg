@@ -108,6 +108,14 @@ def run():
         if url.path not in supported_writes:
             raise AssertionError(f"未预期的接口：{url.path}")
         writes.append({"path": url.path, "params": body or query})
+        if url.path == "/newcircle/group/modifySelfStock/":
+            from config import DEFAULT_HEADERS
+
+            if mode == "forbidden" or request.headers.get("User-Agent") != DEFAULT_HEADERS["User-Agent"]:
+                denied = response(request, "")
+                denied.status_code = 403
+                denied.reason = "Forbidden"
+                return denied
         if mode == "fail_second_write" and len(writes) == 2:
             raise requests.ConnectionError("offline write failure")
         if mode == "auth_error":

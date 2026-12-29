@@ -104,6 +104,22 @@ class TestTHSBridgeContract(unittest.TestCase):
         self.assertFalse(result["response"]["ok"])
         self.assertEqual(len(result["writes"]), 1)
 
+    def test_forbidden_self_stock_write_with_short_cookie_stops_without_leaking_url(self):
+        result = self.run_bridge({
+            "action": "push",
+            "cookies": {"userid": "synthetic", "flag": "0"},
+            "operations": [
+                {"type": "add_items", "group": "__selfstock__", "symbols": ["002439.SZ", "600519.SH"]},
+            ],
+        }, mode="forbidden")
+        self.assertFalse(result["response"]["ok"])
+        self.assertEqual(len(result["writes"]), 1)
+        self.assertEqual(result["writes"][0]["params"], {"op": ["add"], "stockcode": ["002439_33"]})
+        error = result["response"]["error"]
+        self.assertIn("登录", error)
+        self.assertNotIn("https://", error)
+        self.assertNotIn("4***3", error)
+
     def test_login_failure_redacts_session_created_inside_library(self):
         result = self.run_bridge(
             {"action": "login", "username": "session", "password": "sign"}, mode="login_error"

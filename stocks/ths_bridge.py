@@ -111,6 +111,9 @@ def _push(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(operations, list):
         raise ValueError("operations 必须是列表")
 
+    # 单股增删直接使用共享会话，需要与查询「我的自选」相同的默认请求头。
+    selfstock = _ths_module("selfstock_v2")
+    selfstock.SHARED_SESSION.headers.update(selfstock.DEFAULT_HEADERS)
     with _portfolio(cookies) as portfolio:
         for operation in operations:
             if not isinstance(operation, dict):
@@ -184,16 +187,22 @@ def main() -> int:
         print(json.dumps({"ok": True, "data": result}, ensure_ascii=False))
         return 0
     except Exception as exc:
-        secrets = [
-            str(payload.get("username") or ""),
-            str(payload.get("password") or ""),
-        ]
-        cookies = payload.get("cookies")
-        if isinstance(cookies, dict):
-            secrets.extend(str(value) for value in cookies.values())
-        message = _redact(str(exc), secrets)
+        cause = exc.__cause__
+        response = cause.response if isinstance(cause, requests.HTTPError) else None
         if isinstance(exc, ImportError):
             message = "同花顺依赖缺失或加载路径异常，请在当前 Python 环境运行 pip install -e '.[ths]'"
+        elif response is not None and response.status_code in (401, 403):
+            # 短 Cookie 值可能遮掉状态码，不能靠脱敏后的 URL 判断是否需要重新登录。
+            message = "同花顺拒绝了请求，请检查登录状态并同步自选"
+        else:
+            secrets = [
+                str(payload.get("username") or ""),
+                str(payload.get("password") or ""),
+            ]
+            cookies = payload.get("cookies")
+            if isinstance(cookies, dict):
+                secrets.extend(str(value) for value in cookies.values())
+            message = _redact(str(exc), secrets)
         print(
             json.dumps(
                 {"ok": False, "error": message, "error_type": type(exc).__name__},
