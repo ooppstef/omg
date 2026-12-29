@@ -637,7 +637,7 @@ class TestTHSSync(unittest.TestCase):
             return result
 
         with (
-            patch.object(ths_sync.tempfile, "mkstemp", side_effect=mkstemp),
+            patch.object(tempfile, "mkstemp", side_effect=mkstemp),
             patch.object(os, "fchmod", side_effect=OSError("permission error")),
         ):
             with self.assertRaises(OSError):

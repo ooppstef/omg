@@ -34,6 +34,9 @@ class TestReviewCharts(unittest.TestCase):
         self.assertEqual(bars[-1]["ma10"], 25.5)
         self.assertEqual(bars[-1]["ma20"], 20.5)
         self.assertIsNone(bars[-1]["ma60"])
+        self.assertIsNone(bars[0]["pct"])
+        self.assertEqual(bars[1]["pct"], 100.0)
+        self.assertEqual(bars[2]["pct"], 50.0)
         self.assertIsNone(bars[3]["ma5"])
         self.assertEqual(bars[4]["ma5"], 3)
         limited = review_charts._parse_daily_chart(rows, "2026-01-10")
@@ -46,6 +49,7 @@ class TestReviewCharts(unittest.TestCase):
         rows = [(start + timedelta(days=i), i, i, i, i, -1, "NaN") for i in range(1, 125)]
         bars = review_charts._parse_daily_chart(rows, start + timedelta(days=120))
         self.assertEqual(len(bars), 60)
+        self.assertEqual(bars[0]["pct"], 1.67)
         self.assertEqual(bars[0]["ma60"], 31.5)
         self.assertEqual(bars[-1]["ma60"], 90.5)
         self.assertIsNone(bars[-1]["volume"])

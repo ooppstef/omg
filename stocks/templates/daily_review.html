@@ -1504,6 +1504,30 @@
     }
   }
 
+  function openGroups(link) {
+    const hash = link.hash.replace(/^#/, "");
+    if (!/^groups=[0-9]{6}\.(?:SH|SZ|BJ)$/.test(hash)) return;
+    const target = link.href;
+    const probe = fetch(target.split("#")[0] + "workbench-ping", {
+      cache: "no-store", credentials: "omit", redirect: "error"
+    }).then(async response => response.ok && await response.text() === "omg-ths-web")
+      .catch(() => false);
+    const timeout = new Promise(resolve => setTimeout(() => resolve(false), 800));
+    Promise.race([probe, timeout]).then(running => {
+      if (running) {
+        const opened = window.open(target, "_blank");
+        if (opened) opened.opener = null;
+        else window.location.href = target;
+        return;
+      }
+      const frame = document.createElement("iframe");
+      frame.hidden = true;
+      frame.src = "omgweb://" + hash;
+      document.body.append(frame);
+      setTimeout(() => frame.remove(), 1500);
+    });
+  }
+
   function ensureDialog() {
     if (dialog) return dialog;
     dialog = document.createElement("dialog");
@@ -1516,10 +1540,16 @@
       '<button type="button" data-chart-mode="intraday">分时</button>' +
       '<button type="button" data-chart-mode="daily">日 K</button></div>' +
       '<a class="stock-groups" href="http://127.0.0.1:8765/" target="_blank" rel="noopener noreferrer" ' +
-      'title="在本机工作台管理分组。未启动时，请在项目目录运行 python main_controller.py web">管理分组 ↗</a></div>' +
+      'title="macOS 可通过启动器打开本机工作台。若未打开，请先运行 omg web">管理分组 ↗</a></div>' +
       '<div class="stock-chart-view"></div>';
     document.body.append(dialog);
     dialog.querySelector(".stock-chart-close").addEventListener("click", () => dialog.close());
+    const groupsLink = dialog.querySelector(".stock-groups");
+    groupsLink.addEventListener("click", event => {
+      if (!groupsLink.hash) return;
+      event.preventDefault();
+      openGroups(groupsLink);
+    });
     dialog.addEventListener("click", event => {
       if (event.target !== dialog) return;
       const box = dialog.getBoundingClientRect();
@@ -1678,6 +1708,7 @@
         el("span", "", "高 " + price(bar.high)),
         el("span", "", "低 " + price(bar.low)),
         el("span", tone(bar.close - bar.open), "收 " + price(bar.close)),
+        el("span", tone(bar.pct), "涨跌幅 " + (Number.isFinite(bar.pct) ? signed(bar.pct) + "%" : "—")),
         el("span", "", "成交额 " + fmtAmount(bar.amount))
       );
     }

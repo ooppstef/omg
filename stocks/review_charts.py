@@ -73,6 +73,7 @@ def _parse_daily_chart(rows, data_date=None):
         opening, close, high, low = prices
         volume = _quantity(row, 5)
         amount = _quantity(row, 6)
+        previous = closes[-1] if closes else None
         closes.append(close)
         bar = {
             "date": day,
@@ -80,6 +81,7 @@ def _parse_daily_chart(rows, data_date=None):
             "close": round(close, 3),
             "high": round(high, 3),
             "low": round(low, 3),
+            "pct": round((close - previous) / previous * 100, 2) if previous else None,
             "volume": volume,
             "amount": amount,
         }
