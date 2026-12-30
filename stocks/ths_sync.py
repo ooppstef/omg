@@ -331,7 +331,7 @@ def _fetch_remote(settings: dict[str, Any], *, self_only: bool = False) -> list[
 
 
 def fetch_self_stocks() -> list[str] | None:
-    """复盘只读云端星标组，不更新工作台缓存。None 表示未配置或无此组，空列表表示已清空。"""
+    """只读云端星标组，不更新工作台缓存。None 表示未配置或无此组，空列表表示已清空。"""
     settings = _settings()
     if not settings["configured"]:
         return None

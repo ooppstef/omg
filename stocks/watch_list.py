@@ -1,8 +1,11 @@
 import re
+import sys
 from enum import Enum
-import stocks.db as db
-import stocks.list_parser as list_parser
-import stocks.market as market
+
+from stocks import list_parser, ths_quotes, ths_sync
+from stocks.review_data import shared
+from stocks.universe import market_prefix
+from stocks.util import fmt_chg
 
 
 class ListType(Enum):
@@ -11,6 +14,8 @@ class ListType(Enum):
 
 
 def get_stock_list(list_type: ListType):
+    from stocks import db
+
     list_data = list_parser.get_section_by_name(list_type.value)
     stocks = []
     pattern_alpha = re.compile(r"^[A-Za-z]+$")
@@ -29,6 +34,8 @@ def get_stock_list(list_type: ListType):
 
 
 def get_stock_list_current_price(list_type: ListType, print_result=True):
+    from stocks import market
+
     stocks = get_stock_list(list_type)
     stock_codes = [stock.code for stock in stocks]
     data_list = market.get_market_current_price(stock_codes)
@@ -40,3 +47,57 @@ def get_stock_list_current_price(list_type: ListType, print_result=True):
 
 def get_watch_list_current_price(print_result=True):
     return get_stock_list_current_price(ListType.WATCH, print_result)
+
+
+def _watch_inputs():
+    symbols = ths_sync.fetch_self_stocks()
+    source = "同花顺 · 我的自选"
+    errors = []
+    if symbols is None:
+        source = "my_list.txt · # 自选"
+        symbols = []
+        for stock in get_stock_list(ListType.WATCH):
+            try:
+                market = stock.exchange or market_prefix(stock.code).upper()
+            except ValueError as exc:
+                errors.append(str(exc))
+                continue
+            symbols.append(f"{stock.code}.{market}")
+    return {"source": source, "symbols": symbols, "quotes": {}, "errors": errors}
+
+
+def snapshot() -> dict:
+    """命令行和复盘共用同一取数逻辑，复盘补查时沿用本轮名单和已成功的报价。"""
+    watch = shared(_watch_inputs)
+    quotes = watch["quotes"]
+    missing = [symbol for symbol in watch["symbols"] if symbol not in quotes]
+    if missing:
+        quotes.update(ths_quotes.quotes(missing))
+    return watch
+
+
+def print_watchlist() -> bool:
+    try:
+        watch = snapshot()
+    except ths_sync.THSSyncError as exc:
+        print(f"读取同花顺自选失败：{exc}", file=sys.stderr)
+        return False
+
+    for error in watch["errors"]:
+        print(error, file=sys.stderr)
+    symbols = watch["symbols"]
+    if not symbols:
+        if watch["errors"]:
+            return False
+        print(f'{watch["source"]} · 自选为空')
+        return True
+
+    print(f'{watch["source"]}（{len(symbols)} 只）  行情来自腾讯')
+    print("代码                 现价    涨跌幅  名称")
+    for symbol in symbols:
+        row = watch["quotes"].get(symbol, {})
+        price = row.get("price")
+        digits = 3 if symbol.endswith("ETF") else 2
+        price_text = f"{price:.{digits}f}" if price is not None else "-"
+        print(f"{symbol:<14} {price_text:>10} {fmt_chg(row.get('pct')):>9}  {row.get('name') or '-'}")
+    return True

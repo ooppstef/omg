@@ -4,6 +4,7 @@ import sys
 
 
 COMMAND_META = {
+    "list": (None, "查看自选行情（优先使用同花顺「我的自选」）"),
     "web": (None, "同花顺自选工作台"),
     "chat": (None, "AI 复盘与对话"),
     "init": ("init_data", "初始化本地数据"),
@@ -20,6 +21,11 @@ COMMANDS = tuple(COMMAND_META)
 
 
 def run_command(command):
+    if command == "list":
+        from stocks.watch_list import print_watchlist
+
+        return print_watchlist()
+
     if command == "web":
         try:
             from stocks.ths_web import main as web_main
@@ -169,7 +175,7 @@ def main():
     args = parser.parse_args()
 
     if not args.k and not args.command:
-        print('同花顺自选  omg web\n收盘后复盘  omg chat "今日复盘"\n全部命令    omg --help')
+        print('查看自选    omg list\n管理自选    omg web\n收盘后复盘  omg chat "今日复盘"\n全部命令    omg --help')
         return 2
 
     if args.command == "chat":

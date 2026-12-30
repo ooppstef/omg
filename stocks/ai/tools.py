@@ -295,36 +295,12 @@ def _tool_leaders(args: dict) -> dict:
     return _ok(data)
 
 
-def _watch_inputs():
-    """本轮固定名单，补查时沿用已成功的报价。"""
-    from stocks import ths_sync, watch_list
-    from stocks.universe import market_prefix
-
-    symbols = ths_sync.fetch_self_stocks()
-    source = "同花顺 · 我的自选"
-    errors = []
-    if symbols is None:
-        source = "my_list.txt · # 自选"
-        symbols = []
-        for stock in watch_list.get_stock_list(watch_list.ListType.WATCH):
-            try:
-                market = stock.exchange or market_prefix(stock.code).upper()
-            except ValueError as exc:
-                errors.append(str(exc))
-                continue
-            symbols.append(f"{stock.code}.{market}")
-    return {"source": source, "symbols": symbols, "quotes": {}, "errors": errors}
-
-
 def _review_watchlist() -> dict:
     """指数摘要和逐票分析共用同一份自选快照。"""
-    from stocks import ths_quotes
+    from stocks import ths_quotes, watch_list
 
-    watch = shared(_watch_inputs)
+    watch = watch_list.snapshot()
     symbols, quotes = watch["symbols"], watch["quotes"]
-    missing = [symbol for symbol in symbols if symbol not in quotes]
-    if missing:
-        quotes.update(ths_quotes.quotes(missing))
     stocks, others, errors = [], {}, list(watch["errors"])
     for symbol in symbols:
         market = symbol.rpartition(".")[2]

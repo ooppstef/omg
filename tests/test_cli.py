@@ -8,14 +8,82 @@ from unittest.mock import patch
 import pandas as pd
 
 import main_controller
-from stocks import main
+from stocks import main, ths_sync
 from stocks.filter import entry
 
 
 class TestCli(unittest.TestCase):
+    def test_list_shows_cloud_order_including_etfs_indexes_and_missing_quotes(self):
+        symbols = ["510300.SHETF", "000001.ZS", "000001.SZ", "920978.BJ"]
+        quotes = {
+            "000001.SZ": {"name": "样本股", "price": 10, "pct": 1.2},
+            "510300.SHETF": {"name": "样本ETF", "price": 4.065, "pct": -0.32},
+            "000001.ZS": {"name": "上证指数", "price": 3000, "pct": 0},
+        }
+        with (
+            patch("sys.argv", ["omg", "list"]),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=symbols) as cloud,
+            patch("stocks.watch_list.get_stock_list") as local,
+            patch("stocks.ths_quotes.quotes", return_value=quotes) as fetch,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(main_controller.main(), 0)
+
+        cloud.assert_called_once_with()
+        local.assert_not_called()
+        fetch.assert_called_once_with(symbols)
+        source, header, *rows = output.getvalue().splitlines()
+        self.assertIn("同花顺 · 我的自选", source)
+        self.assertEqual(header.split(), ["代码", "现价", "涨跌幅", "名称"])
+        self.assertEqual([line.split() for line in rows], [
+            ["510300.SHETF", "4.065", "-0.32%", "样本ETF"],
+            ["000001.ZS", "3000.00", "+0.00%", "上证指数"],
+            ["000001.SZ", "10.00", "+1.20%", "样本股"],
+            ["920978.BJ", "-", "-", "-"],
+        ])
+
+    def test_list_keeps_empty_cloud_list_and_skips_quotes(self):
+        with (
+            patch("sys.argv", ["omg", "list"]),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=[]),
+            patch("stocks.watch_list.get_stock_list") as local,
+            patch("stocks.ths_quotes.quotes") as fetch,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(main_controller.main(), 0)
+        self.assertIn("同花顺 · 我的自选", output.getvalue())
+        self.assertIn("自选为空", output.getvalue())
+        local.assert_not_called()
+        fetch.assert_not_called()
+
+    def test_list_reports_cloud_failure_without_using_local_list(self):
+        with (
+            patch("sys.argv", ["omg", "list"]),
+            patch.object(ths_sync, "fetch_self_stocks", side_effect=ths_sync.THSSyncError("登录失败")),
+            patch("stocks.watch_list.get_stock_list") as local,
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            self.assertEqual(main_controller.main(), 1)
+        self.assertIn("登录失败", error.getvalue())
+        local.assert_not_called()
+
+    def test_list_uses_only_local_watch_section_without_cloud_group(self):
+        with (
+            patch("sys.argv", ["omg", "list"]),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=None),
+            patch("stocks.list_parser.parse_my_list", return_value={"自选": ["600000"], "查看": ["000001"]}),
+            patch("stocks.db.search_base_by_code", return_value=None),
+            patch("stocks.ths_quotes.quotes", return_value={}) as fetch,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(main_controller.main(), 0)
+        fetch.assert_called_once_with(["600000.SH"])
+        self.assertIn("my_list.txt", output.getvalue())
+        self.assertIn("600000.SH", output.getvalue())
+
     def test_retired_local_watchlist_commands_are_rejected(self):
         with patch("main_controller.run_command") as dispatch, redirect_stderr(io.StringIO()):
-            for command in ("copy", "notice", "list"):
+            for command in ("copy", "notice"):
                 with self.subTest(command=command), patch("sys.argv", ["omg", command]):
                     with self.assertRaises(SystemExit) as error:
                         main_controller.main()
