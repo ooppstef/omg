@@ -32,13 +32,12 @@ class TestCli(unittest.TestCase):
         cloud.assert_called_once_with()
         local.assert_not_called()
         fetch.assert_called_once_with(symbols)
-        header, *rows = output.getvalue().splitlines()
-        self.assertEqual(header.split(), ["代码", "现价", "涨跌幅", "名称"])
-        self.assertEqual([line.split() for line in rows], [
-            ["510300.SHETF", "4.065", "-0.32%", "样本ETF"],
-            ["000001.ZS", "3000.00", "+0.00%", "上证指数"],
-            ["000001.SZ", "10.00", "+1.20%", "样本股"],
-            ["920978.BJ", "-", "-", "-"],
+        self.assertEqual(output.getvalue().splitlines(), [
+            "代码           现价       涨跌幅     名称",
+            "510300.SHETF   4.065      -0.32%     样本ETF",
+            "000001.ZS      3000.00    +0.00%     上证指数",
+            "000001.SZ      10.00      +1.20%     样本股",
+            "920978.BJ      -          -          -",
         ])
 
     def test_list_appends_seal_amount_only_to_sealed_rows(self):

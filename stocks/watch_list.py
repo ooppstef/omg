@@ -93,13 +93,13 @@ def print_watchlist() -> bool:
         print(f'{watch["source"]} · 自选为空')
         return True
 
-    print("代码                 现价    涨跌幅  名称")
+    print("代码           现价       涨跌幅     名称")
     for symbol in symbols:
         row = watch["quotes"].get(symbol, {})
         price = row.get("price")
         digits = 3 if symbol.endswith("ETF") else 2
         price_text = f"{price:.{digits}f}" if price is not None else "-"
-        line = f"{symbol:<14} {price_text:>10} {fmt_chg(row.get('pct')):>9}  {row.get('name') or '-'}"
+        line = f"{symbol:<14} {price_text:<10} {fmt_chg(row.get('pct')):<9}  {row.get('name') or '-'}"
         if seal := row.get("seal_amount"):
             line += f"  封单约 {format_money(seal)}"
         print(line)
