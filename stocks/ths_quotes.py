@@ -15,7 +15,8 @@ from stocks import paths
 from stocks.util import finite_float
 
 
-INDEXES = ("000001.ZS", "399001.ZS", "399006.ZS")
+INDEX_LABELS = {"000001.ZS": "上证", "399001.ZS": "深证", "399006.ZS": "创业板"}
+INDEXES = tuple(INDEX_LABELS)
 # 上证 A 股、深证 A 股、北证 50 行情中的市场统计。北证行的涨跌家数覆盖北交所全市场。
 _MARKET_IDS = ("1.000002", "0.399107", "0.899050")
 STOCK_PREFIXES = {"SH": "sh", "KC": "sh", "KCB": "sh", "SZ": "sz", "CYB": "sz", "BJ": "bj"}

@@ -68,7 +68,7 @@ def _watch_inputs():
 
 
 def snapshot() -> dict:
-    """命令行和复盘共用同一取数逻辑，复盘补查时沿用本轮名单和已成功的报价。"""
+    """复盘补查时沿用本轮自选名单和已成功的报价。"""
     watch = shared(_watch_inputs)
     quotes = watch["quotes"]
     missing = [symbol for symbol in watch["symbols"] if symbol not in quotes]
@@ -79,7 +79,7 @@ def snapshot() -> dict:
 
 def print_watchlist() -> bool:
     try:
-        watch = snapshot()
+        watch = _watch_inputs()
     except ths_sync.THSSyncError as exc:
         print(f"读取同花顺自选失败：{exc}", file=sys.stderr)
         return False
@@ -87,15 +87,22 @@ def print_watchlist() -> bool:
     for error in watch["errors"]:
         print(error, file=sys.stderr)
     symbols = watch["symbols"]
+    if not symbols and watch["errors"]:
+        return False
+
+    quotes = ths_quotes.quotes([*ths_quotes.INDEXES, *symbols])
+    print("   ".join(
+        f"{label}:{fmt_chg(quotes.get(symbol, {}).get('pct'))}"
+        for symbol, label in ths_quotes.INDEX_LABELS.items()
+    ))
     if not symbols:
-        if watch["errors"]:
-            return False
         print(f'{watch["source"]} · 自选为空')
         return True
 
+    print()
     print("代码           现价       涨跌幅     名称")
     for symbol in symbols:
-        row = watch["quotes"].get(symbol, {})
+        row = quotes.get(symbol, {})
         price = row.get("price")
         digits = 3 if symbol.endswith("ETF") else 2
         price_text = f"{price:.{digits}f}" if price is not None else "-"

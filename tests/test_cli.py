@@ -8,17 +8,19 @@ from unittest.mock import patch
 import pandas as pd
 
 import main_controller
-from stocks import main, ths_sync
+from stocks import main, ths_quotes, ths_sync
 from stocks.filter import entry
 
 
 class TestCli(unittest.TestCase):
-    def test_list_shows_cloud_order_including_etfs_indexes_and_missing_quotes(self):
+    def test_list_shows_index_changes_above_header_and_preserves_cloud_order(self):
         symbols = ["510300.SHETF", "000001.ZS", "000001.SZ", "920978.BJ"]
         quotes = {
             "000001.SZ": {"name": "样本股", "price": 10, "pct": 1.2},
             "510300.SHETF": {"name": "样本ETF", "price": 4.065, "pct": -0.32},
-            "000001.ZS": {"name": "上证指数", "price": 3000, "pct": 0},
+            "000001.ZS": {"name": "上证指数", "price": 3000, "pct": 0.15},
+            "399001.ZS": {"pct": -1.23},
+            "399006.ZS": {"pct": 0},
         }
         with (
             patch("sys.argv", ["omg", "list"]),
@@ -31,11 +33,13 @@ class TestCli(unittest.TestCase):
 
         cloud.assert_called_once_with()
         local.assert_not_called()
-        fetch.assert_called_once_with(symbols)
+        fetch.assert_called_once_with([*ths_quotes.INDEXES, *symbols])
         self.assertEqual(output.getvalue().splitlines(), [
+            "上证:+0.15%   深证:-1.23%   创业板:+0.00%",
+            "",
             "代码           现价       涨跌幅     名称",
             "510300.SHETF   4.065      -0.32%     样本ETF",
-            "000001.ZS      3000.00    +0.00%     上证指数",
+            "000001.ZS      3000.00    +0.15%     上证指数",
             "000001.SZ      10.00      +1.20%     样本股",
             "920978.BJ      -          -          -",
         ])
@@ -53,25 +57,27 @@ class TestCli(unittest.TestCase):
             redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(main_controller.main(), 0)
-        fetch.assert_called_once_with(list(quotes))
-        _, first, normal, last = output.getvalue().splitlines()
+        fetch.assert_called_once_with([*ths_quotes.INDEXES, *quotes])
+        first, normal, last = output.getvalue().splitlines()[3:]
         self.assertTrue(first.endswith("封板甲  封单约 807 万元"))
         self.assertTrue(normal.endswith("未封板"))
         self.assertTrue(last.endswith("封板乙  封单约 1.30 亿元"))
 
-    def test_list_keeps_empty_cloud_list_and_skips_quotes(self):
+    def test_list_keeps_index_summary_and_empty_cloud_notice_without_quotes(self):
         with (
             patch("sys.argv", ["omg", "list"]),
             patch.object(ths_sync, "fetch_self_stocks", return_value=[]),
             patch("stocks.watch_list.get_stock_list") as local,
-            patch("stocks.ths_quotes.quotes") as fetch,
+            patch("stocks.ths_quotes.quotes", return_value={}) as fetch,
             redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(main_controller.main(), 0)
-        self.assertIn("同花顺 · 我的自选", output.getvalue())
-        self.assertIn("自选为空", output.getvalue())
         local.assert_not_called()
-        fetch.assert_not_called()
+        fetch.assert_called_once_with(list(ths_quotes.INDEXES))
+        self.assertEqual(output.getvalue().splitlines(), [
+            "上证:-   深证:-   创业板:-",
+            "同花顺 · 我的自选 · 自选为空",
+        ])
 
     def test_list_reports_cloud_failure_without_using_local_list(self):
         with (
@@ -94,8 +100,10 @@ class TestCli(unittest.TestCase):
             redirect_stdout(io.StringIO()) as output,
         ):
             self.assertEqual(main_controller.main(), 0)
-        fetch.assert_called_once_with(["600000.SH"])
-        header, row = output.getvalue().splitlines()
+        fetch.assert_called_once_with([*ths_quotes.INDEXES, "600000.SH"])
+        summary, gap, header, row = output.getvalue().splitlines()
+        self.assertEqual(summary, "上证:-   深证:-   创业板:-")
+        self.assertEqual(gap, "")
         self.assertTrue(header.startswith("代码"))
         self.assertEqual(row.split(), ["600000.SH", "-", "-", "-"])
 

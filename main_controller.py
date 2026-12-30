@@ -4,7 +4,7 @@ import sys
 
 
 COMMAND_META = {
-    "list": (None, "查看自选行情（优先使用同花顺「我的自选」）"),
+    "list": (None, "查看三大指数和自选行情（优先使用同花顺「我的自选」）"),
     "web": (None, "同花顺自选工作台"),
     "chat": (None, "AI 复盘与对话"),
     "init": ("init_data", "初始化本地数据"),
