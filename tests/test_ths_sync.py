@@ -55,6 +55,38 @@ class TestTHSValidation(unittest.TestCase):
         self.assertEqual(row["pct"], -0.32)
         self.assertEqual(row["amount"], 4621140000)
         self.assertEqual(row["as_of"], "2026-12-21T15:00:00+08:00")
+        self.assertNotIn("seal_amount", row)
+
+    def test_seal_amount_uses_quoted_limit_and_bid_lots(self):
+        for code, previous, limit, pct, yuan in (
+            ("sh600001", "10.00", "10.50", "5.00", 10_500_000),
+            ("sz000590", "7.34", "8.07", "9.95", 8_070_000),
+            ("sz300779", "26.99", "32.39", "20.01", 32_390_000),
+            ("bj920978", "10.00", "13.00", "30.00", 13_000_000),
+        ):
+            with self.subTest(code=code, pct=pct):
+                fields = [""] * 48
+                fields[3:5] = [limit, previous]
+                fields[9:11] = [limit, "10000"]
+                fields[20], fields[32], fields[47] = "0", pct, limit
+                raw = f'v_{code}="' + "~".join(fields) + '";'
+                row = ths_quotes._parse_quotes(raw)[code]
+                self.assertEqual(row["seal_amount"], yuan)
+
+    def test_no_seal_when_below_limit_opened_or_missing_bid(self):
+        for index, value in (
+            (47, "12.00"), (47, "-1"), (47, ""), (3, "10.99"), (9, "10.99"),
+            (10, "0"), (10, "-"), (20, "300"), (20, "-"),
+        ):
+            with self.subTest(index=index, value=value):
+                fields = [""] * 48
+                fields[3:5] = ["11.00", "10.00"]
+                fields[9:11] = ["11.00", "10000"]
+                fields[20], fields[32], fields[47] = "0", "10.00", "11.00"
+                fields[index] = value
+                raw = 'v_sz300001="' + "~".join(fields) + '";'
+                row = ths_quotes._parse_quotes(raw)["sz300001"]
+                self.assertNotIn("seal_amount", row)
 
     def test_intraday_uses_latest_session_and_omits_lunch_and_after_hours(self):
         rows = [

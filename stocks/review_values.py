@@ -23,7 +23,9 @@ def _number(value):
     return Decimal(str(value))
 
 
-def _money(yuan):
+def format_money(yuan: Decimal | float) -> str:
+    if not isinstance(yuan, Decimal):
+        yuan = Decimal(str(yuan))
     if abs(yuan) >= _YI:
         scale, unit, digits = _YI, "亿元", 2
     elif abs(yuan) >= _WAN:
@@ -177,8 +179,8 @@ def render_fields(rendered, facts, gap, *, owner=None):
                 return gap(code, error or "缺少同日金额")
             value += fact[key]
         if key == "large_order_net_inflow":
-            return ("东财大单净额流出 " if value < 0 else "东财大单净额流入 ") + _money(abs(value))
-        return _money(value)
+            return ("东财大单净额流出 " if value < 0 else "东财大单净额流入 ") + format_money(abs(value))
+        return format_money(value)
 
     return STOCK_FIELD.sub(field, rendered)
 
@@ -189,8 +191,8 @@ def render_market(rendered, listing, day, gap):
     token = "{{sh_sz_amount}}"
     if close.get("trade_date") != day or value is None or value <= 0:
         return rendered.replace(token, gap("沪深两市", "缺少同日全天成交额")) if token in rendered else rendered
-    rendered = rendered.replace(token, _money(value))
-    rendered = _MARKET.sub(lambda m: m[0] if _matches(m, value) else _replace_value(m, _money(value)), rendered)
+    rendered = rendered.replace(token, format_money(value))
+    rendered = _MARKET.sub(lambda m: m[0] if _matches(m, value) else _replace_value(m, format_money(value)), rendered)
     change = _number(close.get("change_yi"))
     if change is not None:
         direction = "少" if change < 0 else "多"
@@ -198,7 +200,7 @@ def render_market(rendered, listing, day, gap):
         def comparison(match):
             if match["direction"] == direction and _matches(match, abs(change) * _YI):
                 return match[0]
-            return match["prefix"] + direction + " " + _money(abs(change) * _YI)
+            return match["prefix"] + direction + " " + format_money(abs(change) * _YI)
 
         rendered = _CHANGE.sub(comparison, rendered)
     return rendered
@@ -259,9 +261,9 @@ def check_literals(fragment, code, fact, gap, *, rank=False):
                 sign += "占成交额" if "占成交额" in label else "占比"
                 replacement = f"{abs(raw_value):.2f}%"
             else:
-                replacement = _money(abs(raw_value))
+                replacement = format_money(abs(raw_value))
             return _replace_value(match, replacement).replace(label, name + sign, 1)
-        replacement = _money(value) if unit in _SCALE else f"{value:.2f}{unit}"
+        replacement = format_money(value) if unit in _SCALE else f"{value:.2f}{unit}"
         return _replace_value(match, replacement)
 
     if rank:

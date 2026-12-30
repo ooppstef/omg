@@ -32,8 +32,7 @@ class TestCli(unittest.TestCase):
         cloud.assert_called_once_with()
         local.assert_not_called()
         fetch.assert_called_once_with(symbols)
-        source, header, *rows = output.getvalue().splitlines()
-        self.assertIn("同花顺 · 我的自选", source)
+        header, *rows = output.getvalue().splitlines()
         self.assertEqual(header.split(), ["代码", "现价", "涨跌幅", "名称"])
         self.assertEqual([line.split() for line in rows], [
             ["510300.SHETF", "4.065", "-0.32%", "样本ETF"],
@@ -41,6 +40,25 @@ class TestCli(unittest.TestCase):
             ["000001.SZ", "10.00", "+1.20%", "样本股"],
             ["920978.BJ", "-", "-", "-"],
         ])
+
+    def test_list_appends_seal_amount_only_to_sealed_rows(self):
+        quotes = {
+            "000590.SZ": {"name": "封板甲", "price": 8.07, "pct": 9.95, "seal_amount": 8_070_000},
+            "300001.CYB": {"name": "未封板", "price": 11, "pct": 10},
+            "920978.BJ": {"name": "封板乙", "price": 13, "pct": 30, "seal_amount": 130_000_000},
+        }
+        with (
+            patch("sys.argv", ["omg", "list"]),
+            patch.object(ths_sync, "fetch_self_stocks", return_value=list(quotes)),
+            patch("stocks.ths_quotes.quotes", return_value=quotes) as fetch,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(main_controller.main(), 0)
+        fetch.assert_called_once_with(list(quotes))
+        _, first, normal, last = output.getvalue().splitlines()
+        self.assertTrue(first.endswith("封板甲  封单约 807 万元"))
+        self.assertTrue(normal.endswith("未封板"))
+        self.assertTrue(last.endswith("封板乙  封单约 1.30 亿元"))
 
     def test_list_keeps_empty_cloud_list_and_skips_quotes(self):
         with (
@@ -78,8 +96,9 @@ class TestCli(unittest.TestCase):
         ):
             self.assertEqual(main_controller.main(), 0)
         fetch.assert_called_once_with(["600000.SH"])
-        self.assertIn("my_list.txt", output.getvalue())
-        self.assertIn("600000.SH", output.getvalue())
+        header, row = output.getvalue().splitlines()
+        self.assertTrue(header.startswith("代码"))
+        self.assertEqual(row.split(), ["600000.SH", "-", "-", "-"])
 
     def test_retired_local_watchlist_commands_are_rejected(self):
         with patch("main_controller.run_command") as dispatch, redirect_stderr(io.StringIO()):

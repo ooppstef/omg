@@ -77,6 +77,18 @@ def etf_catalog():
     }
 
 
+def _seal_amount(fields, price):
+    """现价和买一价都在当日涨停价，且卖一无挂单时，按买一手数估算封单金额（元）。"""
+    if price is None or len(fields) <= 47 or price != finite_float(fields[47]):
+        return None
+    bid_price = finite_float(fields[9])
+    bid_lots = finite_float(fields[10])
+    ask_lots = finite_float(fields[20])
+    if bid_price != price or bid_lots is None or bid_lots <= 0 or ask_lots != 0:
+        return None
+    return round(price * bid_lots * 100, 2)
+
+
 def _parse_quotes(text):
     """腾讯完整行情以 ~ 分隔，成交额字段 37 的单位为万元。"""
     result = {}
@@ -91,7 +103,7 @@ def _parse_quotes(text):
             stamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(tzinfo=_TZ)
         except ValueError:
             stamp = None
-        result[key.removeprefix("v_")] = {
+        row = {
             "name": fields[1],
             "price": price if price and price > 0 else None,
             "previous_close": finite_float(fields[4]),
@@ -104,6 +116,9 @@ def _parse_quotes(text):
             "turnover": finite_float(fields[38]),
             "as_of": stamp.isoformat() if stamp else None,
         }
+        if (seal := _seal_amount(fields, row["price"])) is not None:
+            row["seal_amount"] = seal
+        result[key.removeprefix("v_")] = row
     return result
 
 
